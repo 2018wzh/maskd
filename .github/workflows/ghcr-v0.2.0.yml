@@ -1,0 +1,60 @@
+name: Publish GHCR v0.2.0
+on:
+  push:
+    branches:
+      - codex/ghcr-v0.2.0
+permissions:
+  contents: read
+  packages: write
+jobs:
+  container:
+    name: Build and publish ${{ matrix.variant }} image
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            image: ghcr.io/2018wzh/maskd
+            dockerfile: deploy/Dockerfile.cpu
+          - variant: cuda
+            image: ghcr.io/2018wzh/maskd-cuda
+            dockerfile: deploy/Dockerfile.cuda
+    env:
+      RELEASE: v0.2.0
+      SOURCE_REVISION: bd51cd2965118443b543699413832bfccf262c03
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.2.0
+          persist-credentials: false
+      - name: Verify checkout
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+      - name: Free runner disk space for CUDA
+        if: matrix.variant == 'cuda'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Authenticate to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build, smoke test, and push version tag
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:$RELEASE"
+          if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+            echo "Version tag already exists: $ref" >&2
+            exit 1
+          fi
+          docker buildx build --load --platform linux/amd64 --file "$DOCKERFILE" \
+            --tag "$ref" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --label "org.opencontainers.image.version=$RELEASE" .
+          docker run --rm "$ref" --version
+          docker push "$ref"
+          docker buildx imagetools inspect "$ref"
+          printf '%s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+
