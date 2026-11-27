@@ -25,7 +25,6 @@ edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
 description = "High-performance transparent LLM privacy reverse proxy in Rust with reversible vault and process-isolated OPF inference"
-homepage = "https://github.com/2018wzh/maskd"
 repository = "https://github.com/2018wzh/maskd"
 keywords = ["llm", "privacy", "proxy", "pii", "security"]
 categories = ["network-programming", "web-programming::http-server"]
@@ -58,7 +57,6 @@ dashmap = "6.2"
 arc-swap = "1.9"
 moka = { version = "0.12", features = ["future", "sync"] }
 rayon = "1.12"
-parking_lot = "0.12"
 bytemuck = { version = "1.22", features = ["derive"] }
 half = { version = "2.7", features = ["bytemuck"] }
 
@@ -103,7 +101,6 @@ prometheus-client = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
 rust-embed = "8.5"
 mime_guess = "2.0"
-dioxus = { version = "0.7", features = ["web"] }
 
 # Testing
 proptest = "1.6"

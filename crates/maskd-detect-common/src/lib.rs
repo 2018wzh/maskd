@@ -263,13 +263,9 @@ fn is_sensitive_ipv4(ip: Ipv4Addr) -> bool {
     }
     let o = ip.octets();
     // Skip RFC 5737 documentation IPs (192.0.2.x, 198.51.100.x, 203.0.113.x)
-    if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+    !((o[0] == 192 && o[1] == 0 && o[2] == 2)
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-    {
-        return false;
-    }
-    true
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113))
 }
 
 fn is_sensitive_url(url: &str) -> bool {
