@@ -102,8 +102,8 @@ async fn postgres_unnest_concurrent_convergence_and_revocation() {
     assert_eq!(aliases.len(), 1);
 
     // Revoke session -> generation becomes 2 -> old generation commit must fail
-    let gen = store.revoke_session(sess.session_id).await.unwrap();
-    assert_eq!(gen, 2);
+    let generation = store.revoke_session(sess.session_id).await.unwrap();
+    assert_eq!(generation, 2);
 
     let err = store
         .commit_request_and_entries(RequestCommitInput {

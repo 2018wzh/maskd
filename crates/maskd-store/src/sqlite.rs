@@ -1053,7 +1053,7 @@ fn apply_job_in_tx(tx: &rusqlite::Transaction<'_>, job: &WriteJob) -> Result<Job
                 params![sid.to_string()],
             )
             .map_err(map_sql_err)?;
-            let gen: i64 = tx
+            let generation: i64 = tx
                 .query_row(
                     "SELECT generation FROM sessions WHERE session_id = ?1",
                     params![sid.to_string()],
@@ -1064,7 +1064,7 @@ fn apply_job_in_tx(tx: &rusqlite::Transaction<'_>, job: &WriteJob) -> Result<Job
                 .unwrap_or(0);
             tx.execute("DELETE FROM vault_entries WHERE session_id = ?1", params![sid.to_string()])
                 .map_err(map_sql_err)?;
-            Ok(JobOutcome::I64(gen))
+            Ok(JobOutcome::I64(generation))
         }
         WriteJob::CommitRequest(inp, _) => {
             // Verify session still valid and matches generation fence
@@ -1077,7 +1077,8 @@ fn apply_job_in_tx(tx: &rusqlite::Transaction<'_>, job: &WriteJob) -> Result<Job
                 .optional()
                 .map_err(map_sql_err)?;
             match row {
-                Some((gen, revoked)) if !revoked && gen == inp.session_generation => {}
+                Some((generation, revoked))
+                    if !revoked && generation == inp.session_generation => {}
                 _ => {
                     return Err(MaskdError::Unauthorized(
                         "session revoked or generation mismatch before dispatch".into(),

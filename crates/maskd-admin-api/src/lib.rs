@@ -420,6 +420,10 @@ async fn publish_config(
         Ok(c) => c,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    let prepared = match st.proxy.prepare_config(parsed) {
+        Ok(config) => config,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     let sha = hex::encode(sha256_bytes(req.yaml_body.as_bytes()));
     let rev = match st
         .proxy
@@ -430,7 +434,7 @@ async fn publish_config(
         Ok(r) => r,
         Err(e) => return (StatusCode::CONFLICT, e.to_string()).into_response(),
     };
-    st.proxy.config.store(Arc::new(parsed));
+    st.proxy.config.store(prepared);
     st.proxy.config_revision.store(rev.revision, Ordering::Release);
     Json(ConfigRevisionDto {
         revision: rev.revision,

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/maskd-core",
     "crates/maskd-crypto",
@@ -21,8 +21,8 @@ exclude = ["crates/maskd-admin-ui"]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.82"
+edition = "2024"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "High-performance transparent LLM privacy reverse proxy in Rust with reversible vault and process-isolated OPF inference"
 repository = "https://github.com/2018wzh/maskd"
@@ -39,7 +39,8 @@ hyper-util = { version = "0.1", features = ["full"] }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "set-header"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "gzip", "brotli", "deflate", "zstd"] }
-rustls = { version = "0.23", features = ["ring"] }
+ipnet = { version = "2.12", features = ["serde"] }
+rustls = "0.23"
 tokio-rustls = "0.26"
 flate2 = "1.1"
 brotli = "9.1"

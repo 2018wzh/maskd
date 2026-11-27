@@ -533,9 +533,9 @@ async fn entity_actions_daily_quota_timeout_and_crash_recovery() {
         })
         .await
         .unwrap();
-    let mut cfg_slow = (*st.config.load_full()).clone();
+    let mut cfg_slow = (**st.config.load()).clone();
     cfg_slow.policies.get_mut("slow_pol").unwrap().enable_opf = true;
-    st.config.store(Arc::new(cfg_slow));
+    st.config.store(st.prepare_config(cfg_slow).unwrap());
 
     let t_err = client
         .post(format!("http://{proxy}/v1/chat/completions"))

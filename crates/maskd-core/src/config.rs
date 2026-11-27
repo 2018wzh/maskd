@@ -4,6 +4,7 @@ use crate::error::{MaskdError, Result};
 use crate::{EntityCategory, ProtocolKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +189,26 @@ impl MaskdConfig {
                 field_location: Some("tls_cert_file".into()),
             });
         }
+        for name in self.upstream.resolve.keys() {
+            let valid = name.len() <= 253
+                && name.parse::<IpAddr>().is_err()
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                });
+            if !valid {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_config",
+                    message: format!("invalid DNS hostname in upstream.resolve: {name}"),
+                    field_location: Some("upstream.resolve".into()),
+                });
+            }
+        }
         if !self.policies.contains_key("default") {
             return Err(MaskdError::BadRequest {
                 code: "maskd_invalid_config",
@@ -246,12 +267,19 @@ pub struct UpstreamConfig {
     pub id: String,
     #[serde(default = "default_upstream_url")]
     pub base_url: String,
+    /// Override the dial IP for a URL hostname while retaining its HTTP and TLS identity.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub resolve: HashMap<String, IpAddr>,
     #[serde(default = "default_request_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
     pub follow_redirects: bool,
+    /// Forward the resolved client address to the upstream.
     #[serde(default)]
-    pub trust_forwarded_for: bool,
+    pub forward_client_ip: bool,
+    /// CIDRs allowed to supply or extend X-Forwarded-For.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Default for UpstreamConfig {
@@ -259,9 +287,11 @@ impl Default for UpstreamConfig {
         Self {
             id: default_upstream_id(),
             base_url: default_upstream_url(),
+            resolve: HashMap::new(),
             timeout_ms: default_request_timeout_ms(),
             follow_redirects: false,
-            trust_forwarded_for: false,
+            forward_client_ip: false,
+            trusted_proxies: Vec::new(),
         }
     }
 }

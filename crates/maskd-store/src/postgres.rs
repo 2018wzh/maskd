@@ -252,9 +252,9 @@ impl PostgresStore {
 
         match sess_row {
             Some(r) => {
-                let gen: i64 = r.get(0);
+                let generation: i64 = r.get(0);
                 let rev: bool = r.get(1);
-                if rev || gen != inp.session_generation {
+                if rev || generation != inp.session_generation {
                     return Err(MaskdError::Unauthorized(
                         "session revoked or generation mismatch".into(),
                     ));

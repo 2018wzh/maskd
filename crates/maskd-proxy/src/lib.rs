@@ -4,8 +4,11 @@
 //! - Mandatory Pre-Dispatch `PreparedDispatchToken` verification
 //! - OpenAI Chat, OpenAI Responses (HTTP/SSE + WebSocket), Anthropic Messages, and `/v1/{detect,mask,unmask}`
 
+mod client_ip;
 pub mod metrics;
 pub mod session_resolver;
+mod upstream;
+pub use upstream::ProxyConfig;
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -60,7 +63,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct ProxyState {
-    pub config: Arc<ArcSwap<MaskdConfig>>,
+    pub config: Arc<ArcSwap<ProxyConfig>>,
     pub config_revision: Arc<AtomicI64>,
     pub store: MaskdStore,
     pub vault: Arc<VaultService>,
@@ -69,7 +72,6 @@ pub struct ProxyState {
     pub req_budget: maskd_core::MemoryBudgetSemaphore,
     pub resp_budget: maskd_core::MemoryBudgetSemaphore,
     pub active_streams: Arc<Semaphore>,
-    pub http_client: reqwest::Client,
     pub in_flight_requests: Arc<AtomicU64>,
     pub opf_healthy_override: Arc<std::sync::atomic::AtomicBool>,
     pub metrics: ProxyMetrics,
@@ -90,16 +92,8 @@ impl ProxyState {
             maskd_core::MemoryBudgetSemaphore::new(cfg.limits.response_memory_budget_bytes);
         let active_streams = Arc::new(Semaphore::new(cfg.limits.max_active_response_streams.max(1)));
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(64)
-            .timeout(Duration::from_millis(cfg.upstream.timeout_ms))
-            .build()
-            .map_err(|e| MaskdError::Internal(format!("build reqwest client: {e}")))?;
-
         Ok(Self {
-            config: Arc::new(ArcSwap::from_pointee(cfg)),
+            config: Arc::new(ArcSwap::from_pointee(ProxyConfig::new(cfg, None)?)),
             config_revision: Arc::new(AtomicI64::new(1)),
             store,
             vault,
@@ -108,12 +102,15 @@ impl ProxyState {
             req_budget,
             resp_budget,
             active_streams,
-            http_client: client,
             in_flight_requests: Arc::new(AtomicU64::new(0)),
             opf_healthy_override: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             metrics: ProxyMetrics::new(),
             daily_usage: Arc::new(DashMap::new()),
         })
+    }
+
+    pub fn prepare_config(&self, cfg: MaskdConfig) -> Result<Arc<ProxyConfig>> {
+        Ok(Arc::new(ProxyConfig::new(cfg, Some(&self.config.load()))?))
     }
 }
 
@@ -168,7 +165,7 @@ async fn handle_proxy_request(
 ) -> Response {
     let start_instant = Instant::now();
     let request_id = Uuid::new_v4();
-    let cfg = st.config.load();
+    let cfg = st.config.load_full();
     let method = req.method().clone();
     let uri_path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -224,7 +221,7 @@ async fn handle_proxy_request(
     if matches!(decision, AuthDecision::Bypass { .. })
         || is_passthrough_path(&method, &cfg.passthrough_paths, &uri_path, &downstream_path)
     {
-        return execute_zero_copy_bypass(&st, req, &upstream_base, &downstream_path, &query, request_id, start_instant).await;
+        return execute_zero_copy_bypass(&st, &cfg, req, &upstream_base, &downstream_path, &query, request_id, start_instant).await;
     }
 
     let (subject_id, policy_name, daily_quota) = match decision {
@@ -254,8 +251,11 @@ async fn handle_proxy_request(
                 Ok(u) => u,
                 Err(rej) => return rej.into_response(),
             };
+            let ip = client_ip::resolve(&parts, &cfg.upstream);
+            client_ip::set_headers(&mut parts.headers, ip);
             return handle_responses_ws(
                 st,
+                cfg,
                 ws_upgrade,
                 parts.headers,
                 upstream_base,
@@ -515,9 +515,10 @@ async fn handle_proxy_request(
 
     let upstream_url = join_upstream_url(&upstream_base, &downstream_path, &query);
     let mut up_headers = convert_headers(&parts.headers);
-    strip_internal_headers(&mut up_headers, cfg.upstream.trust_forwarded_for, extracted.is_stream);
+    strip_internal_headers(&mut up_headers, extracted.is_stream);
+    client_ip::set_headers(&mut up_headers, client_ip::resolve(&parts, &cfg.upstream));
 
-    let up_resp = match st
+    let up_resp = match cfg
         .http_client
         .request(parts.method.clone(), &upstream_url)
         .headers(up_headers)
@@ -1067,6 +1068,7 @@ async fn stream_and_restore_sse(
 /// Zero-copy streaming pass-through for unselected API keys (`key_allowlist` bypass) & passthrough paths.
 async fn execute_zero_copy_bypass(
     st: &ProxyState,
+    cfg: &ProxyConfig,
     req: Request,
     upstream_base: &str,
     downstream_path: &str,
@@ -1074,14 +1076,14 @@ async fn execute_zero_copy_bypass(
     request_id: Uuid,
     start_instant: Instant,
 ) -> Response {
-    let cfg = st.config.load();
     let (parts, body) = req.into_parts();
     let upstream_url = join_upstream_url(upstream_base, downstream_path, query);
     let mut up_headers = convert_headers(&parts.headers);
-    strip_bypass_headers(&mut up_headers, cfg.upstream.trust_forwarded_for);
+    strip_bypass_headers(&mut up_headers);
+    client_ip::set_headers(&mut up_headers, client_ip::resolve(&parts, &cfg.upstream));
 
     let req_body = reqwest::Body::wrap_stream(body.into_data_stream());
-    let up_resp = match st
+    let up_resp = match cfg
         .http_client
         .request(parts.method, &upstream_url)
         .headers(up_headers)
@@ -1159,6 +1161,7 @@ async fn execute_zero_copy_bypass(
 #[allow(clippy::too_many_arguments)]
 async fn handle_responses_ws(
     st: ProxyState,
+    cfg: Arc<ProxyConfig>,
     ws_upgrade: WebSocketUpgrade,
     headers: HeaderMap,
     upstream_base: String,
@@ -1168,7 +1171,6 @@ async fn handle_responses_ws(
     policy_name: String,
     request_id: Uuid,
 ) -> Response {
-    let cfg = st.config.load();
     let ws_url = if upstream_base.starts_with("https://") {
         upstream_base.replacen("https://", "wss://", 1)
     } else if upstream_base.starts_with("http://") {
@@ -1194,7 +1196,7 @@ async fn handle_responses_ws(
     };
 
     ws_upgrade.on_upgrade(move |client_ws| async move {
-        if let Err(e) = run_ws_bridge(st, client_ws, full_ws_url, headers, resolved.handle, policy_name).await {
+        if let Err(e) = run_ws_bridge(st, cfg, client_ws, full_ws_url, headers, resolved.handle, policy_name).await {
             tracing::warn!(error = %e, "responses WS bridge ended with error");
         }
     })
@@ -1202,6 +1204,7 @@ async fn handle_responses_ws(
 
 async fn run_ws_bridge(
     st: ProxyState,
+    cfg: Arc<ProxyConfig>,
     client_ws: WebSocket,
     full_ws_url: String,
     headers: HeaderMap,
@@ -1224,7 +1227,7 @@ async fn run_ws_bridge(
         "x-client-request-id",
         "x-codex-beta-features",
         "x-codex-window-id",
-    ] {
+    ].into_iter().chain(client_ip::FORWARDING_HEADERS) {
         if let Some(val) = headers.get(hdr_name) {
             if let (Ok(hn), Ok(hv)) = (
                 tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(hdr_name.as_bytes()),
@@ -1234,14 +1237,13 @@ async fn run_ws_bridge(
             }
         }
     }
-    let (up_ws, _) = tokio_tungstenite::connect_async(req_builder)
+    let up_ws = cfg.connect_websocket(req_builder)
         .await
         .map_err(|e| MaskdError::UpstreamError(format!("upstream ws connect failed: {e}")))?;
 
     let (mut cli_sink, mut cli_stream) = client_ws.split();
     let (mut up_sink, mut up_stream) = up_ws.split();
 
-    let cfg = st.config.load();
     let policy = cfg
         .policies
         .get(&policy_name)

@@ -3,7 +3,7 @@
 [![CI](https://github.com/2018wzh/maskd/actions/workflows/ci.yml/badge.svg)](https://github.com/2018wzh/maskd/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/2018wzh/maskd)](https://github.com/2018wzh/maskd/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 
 `maskd` is a single-binary, high-performance transparent privacy reverse proxy for LLM applications and AI coding agents. It detects and reversibly masks PII, secrets, credentials, and sensitive filesystem paths before payloads leave your perimeter, and seamlessly restores original values across streaming SSE, JSON array streams, WebSocket frames, and escaped JSON tool arguments.
 
@@ -86,7 +86,7 @@ maskd/
 
 ### 1. Build from Source
 
-Prerequisites: Rust `1.82+`, CMake `3.16+`, a C++17 compiler, OpenSSL headers (`libssl-dev`), and `git` (used by CMake `FetchContent` if `worker/opf-worker/third_party/privacy-filter.cpp` is not pre-populated).
+Prerequisites include Rust `1.100+` (2024 Edition), CMake `3.16+`, a C++17 compiler, OpenSSL headers (`libssl-dev`), and `git` (used by CMake `FetchContent` if `worker/opf-worker/third_party/privacy-filter.cpp` is not pre-populated).
 
 ```bash
 # Build C++ OPF worker (CPU AVX2+FMA)
@@ -160,6 +160,21 @@ export MASKD_ADMIN_BOOTSTRAP="<admin-password>"
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
+To connect to a fixed IP while keeping the upstream hostname as HTTP authority,
+TLS SNI, and the certificate name, add an `upstream.resolve` entry:
+
+```yaml
+upstream:
+  base_url: https://llm.example.com
+  resolve:
+    llm.example.com: 192.0.2.10
+```
+
+Use lowercase DNS names and IPv4 or IPv6 addresses. The URL supplies the port.
+The mapping applies to the default upstream and matching route overrides for
+HTTP, SSE, and WebSockets. With a mapping configured, maskd connects directly
+to upstreams and resolves any unlisted hostnames through DNS.
+
 For unified GPU inference (`maskd` + CUDA `opf-worker` for Tesla P4 `sm_61` / L4 `sm_89`):
 
 ```bash
@@ -168,6 +183,26 @@ docker run --rm --gpus all --shm-size=256m -v "$PWD/models/privacy-filter:/model
   maskd-opf-cuda:latest bench --model-dir /models --worker-bin /usr/local/bin/opf-worker \
   --gguf privacy-filter-q8.gguf --threads 1 --normal-workers 1 --bulk-workers 0
 ```
+
+### Client IP Forwarding
+
+Enable client IP forwarding and list the CIDRs of reverse proxies you control.
+
+```yaml
+upstream:
+  forward_client_ip: true
+  trusted_proxies:
+    - 192.0.2.10/32
+    - 2001:db8:1::/48
+```
+
+maskd starts from the TCP peer address and walks `X-Forwarded-For` from right to
+left through trusted proxies. For a direct connection it uses the TCP peer.
+It writes the resolved address to `X-Forwarded-For`, `X-Real-IP`, and `Forwarded`
+on HTTP and SSE requests and on Responses WebSocket handshakes. Forwarding is
+disabled by default. Configure the public edge to replace client-supplied
+forwarding headers with the verified client address before sending requests to
+maskd.
 
 ## Measured Benchmarks
 
@@ -183,7 +218,7 @@ Measured on **Intel Xeon E5-2696 v3 @ 2.30GHz** (Haswell-EP AVX2/FMA, 64 GiB RAM
 | `[L1 Pure Rules]` 128 KiB (50 iters) | `2.874 ms/req` (`43.5 MiB/s`, `4521` hits) | `4.501 ms/req` (`27.8 MiB/s`) |
 | `[L2 OPF SHM]` Cold 1,041 tokens | `461.72 ms` (`2,255 tok/s`, `120` spans) | `291.81 ms` (`3,567 tok/s`, `120` spans) |
 | `[L2 OPF SHM]` Hot `UnitCache` | `17 µs` (`hits=1`) | `13 µs` |
-| `[L4 100 Concurrent SSE Streams]` | `12,000` events in `622.22 ms` (`19,286 tok/s`) | `12,000` events in `856.24 ms` (`14,015 tok/s`) |
+| `[L4 100 Concurrent SSE Streams]` | `12,000` events in `622.22 ms` (`19,286 events/s`) | `12,000` events in `856.24 ms` (`14,015 events/s`) |
 
 ### End-to-End Multi-Protocol HTTP/SSE Proxy Throughput (`maskd serve`)
 
@@ -200,6 +235,114 @@ Measured on **Intel Xeon E5-2696 v3 @ 2.30GHz** (Haswell-EP AVX2/FMA, 64 GiB RAM
 | Host CPU AVX2 OPF `Q8_0` Warm `UnitCache+RuleCache` (2 KiB, 50 SSE) | `32` | `665.3 req/s` (`1.38 MiB/s`) | `33,263 ev/s` | `44.00 / 76.72 / 111.65 ms` |
 | Tesla P4 CUDA OPF `Q8_0` Cold (~500 tok, 2 KiB, 50 SSE) | `1` | `4.9 req/s` | `244 ev/s` | `196.90 / 205.89 / 381.11 ms` |
 | Tesla P4 CUDA OPF `Q8_0` Warm `UnitCache+RuleCache` (2 KiB, 50 SSE) | `32` | `682.6 req/s` (`1.41 MiB/s`) | `34,130 ev/s` | `44.12 / 63.76 / 81.49 ms` |
+
+### DeepSeek V4 Flash Output Throughput With SNI/IP Split
+
+Measured on November 27, 2026, from a Windows client over the public HTTPS
+endpoint. The maskd relay ran on an EC2 c5.large (2 vCPUs, 4 GiB RAM) with
+SQLite and rule-based masking. Each OpenAI Chat Completions SSE request used
+the same prompt, the New API model ID `deepseek-v4-flash`, and a 128-token output
+cap. Thinking was disabled, and the final usage event supplied completion-token
+counts. [Chat Completions request options](https://api-docs.deepseek.com/api/create-chat-completion/)
+
+Output throughput is the sum of the provider-reported `usage.completion_tokens`
+from successful streams divided by the elapsed seconds for the stage, including
+stream drain.
+
+The soak test ran for 602.3 seconds including stream drain. Two workers each
+started at most one request every four seconds and reused HTTPS connections.
+All 295 streams completed with `x-maskd-coverage: checked`, generating 37,760
+completion tokens at 62.7 tokens/s. First visible text arrived in
+1.599 / 2.187 s (P50 / P95), and full stream latency was 2.718 / 4.090 s.
+
+Ten one-minute process samples during the test window showed 62.0–63.4 MiB
+RSS and zero service restarts.
+
+The load ramp used fresh connections at each stage and reused them within
+multi-wave stages. Every sampled stream completed.
+
+| Public route | Concurrency | Successful streams | Completion tokens | Output tokens/s | First text P95 | Full stream P95 |
+|---|---:|---:|---:|---:|---:|---:|
+| maskd | 1 | 8 / 8 | 1,024 | 46.8 | 2.319 s | 3.227 s |
+| maskd | 2 | 8 / 8 | 1,024 | 69.5 | 4.128 s | 5.164 s |
+| maskd | 4 | 8 / 8 | 1,024 | 142.6 | 2.652 s | 4.214 s |
+| maskd | 8 | 8 / 8 | 1,024 | 230.0 | 2.497 s | 4.449 s |
+| maskd | 16 | 16 / 16 | 2,048 | 429.3 | 3.599 s | 4.766 s |
+| maskd | 32 | 32 / 32 | 4,096 | 784.2 | 3.515 s | 4.682 s |
+| Direct New API | 32 | 32 / 32 | 4,096 | 658.3 | 3.403 s | 5.204 s |
+
+Concurrency 32 was the highest tested on the public deployment. Each public
+route at 32 was measured with one batch.
+
+### SNI/IP-Split Proxy Throughput With a Mock Upstream
+
+A separate WSL2 loopback test used a release build on two pinned logical CPUs
+of an AMD Ryzen AI 9 HX 370, with the HTTPS mock and load generator on other
+cores. Both hops used HTTP/1.1 over TLS, and the mock checked the upstream Host
+and SNI. SQLite was on tmpfs. Each concurrency stage had a one-second warmup
+and eight seconds of measured traffic. The protected workload used the same
+2,059-byte request throughout and 24 SSE events per stream, including a split
+placeholder whose restored value the client checked.
+
+| Workload | Concurrency | Successful req/s | P95 latency | Errors |
+|---|---:|---:|---:|---:|
+| Model-list bypass, peak | 64 | 8,003.5 | 12.96 ms | 0 / 64,086 |
+| Protected SSE, fastest error-free stage | 96 | 1,715.4 | 68.22 ms | 0 / 13,809 |
+| Protected SSE | 128 | 1,980.5 | 91.86 ms | 777 / 16,792 (HTTP 429) |
+| Protected SSE | 192 | 1,423.4 | 133.75 ms | 31,451 / 42,938 (HTTP 429) |
+
+The error-free protected stage delivered about 41,170 SSE events/s. At higher
+concurrency the default limit of 100 active streams triggered HTTP 429. Latency
+percentiles in the table cover completed requests.
+
+### Synthetic Throughput With Rust 2024
+
+Measured with the Rust 1.100.0 release build on two logical CPUs of an AMD
+Ryzen AI 9 HX 370 under WSL2. The loopback HTTPS mock and load generator ran on
+separate CPUs. Both hops used HTTP/1.1 over TLS with SNI/IP split and client IP
+forwarding enabled. The protected workload used rule-based masking and
+restoration, a warm rule cache, SQLite on tmpfs, and a limit of 256 active
+response streams.
+
+Each protected request was 2,059 bytes and produced 24 SSE text events. The
+client checked that the assembled response matched the expected restored text.
+The complete text encoded to 109 output tokens per stream with `o200k_base`.
+Token throughput counts those tokens for successful streams over the measured wall time,
+including the time to finish in-flight requests. [Tokenizer definition](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py)
+
+| Workload | Concurrency | Send window | Successful req/s | Output tokens/s | P95 | Errors / attempts |
+|---|---:|---:|---:|---:|---:|---:|
+| Model-list bypass, sweep peak | 128 | 8 s | 6,515.63 | — | 31.60 ms | 0 / 52,256 |
+| Model-list bypass, repeat | 128 | 20 s | 5,750.62 | — | 38.03 ms | 0 / 115,192 |
+| Protected SSE, sweep peak | 128 | 8 s | 1,535.88 | 167,411 | 127.89 ms | 0 / 12,453 |
+| Protected SSE, repeat | 128 | 20 s | 1,688.33 | 184,028 | 108.25 ms | 0 / 33,896 |
+| Protected SSE | 256 | 8 s | 1,292.60 | 140,894 | 293.77 ms | 0 / 10,537 |
+| Protected SSE | 384 | 8 s | 1,251.35 | 136,398 | 333.14 ms | 20,627 / 30,768 (HTTP 429) |
+
+Each stage had a one-second warmup. Latency percentiles cover successful
+requests.
+
+### Synthetic Throughput on the Deployment Host
+
+The same synthetic workload ran with Rust 1.100.0 on the deployment EC2
+c5.large (two vCPUs, Intel Xeon Platinum 8124M). A separate maskd release
+instance shared both vCPUs with the HTTPS mock and load generator. Both hops
+used loopback TLS. The test used the default limit of 100 active response
+streams and 109 output tokens per complete protected stream. The live
+endpoint passed its health checks throughout the run.
+
+| Workload | Concurrency | Send window | Successful req/s | Output tokens/s | P95 | Errors / attempts |
+|---|---:|---:|---:|---:|---:|---:|
+| Model-list bypass, sweep peak | 32 | 8 s | 10,195.76 | — | 4.94 ms | 0 / 81,583 |
+| Model-list bypass, repeat | 32 | 20 s | 9,969.73 | — | 5.07 ms | 0 / 199,417 |
+| Model-list bypass | 128 | 8 s | 3,224.94 | — | 92.69 ms | 0 / 25,864 |
+| Protected SSE, fastest error-free stage | 100 | 8 s | 1,689.30 | 184,134 | 71.27 ms | 0 / 13,625 |
+| Protected SSE, repeat | 100 | 20 s | 1,670.00 | 182,030 | 71.38 ms | 0 / 33,483 |
+| Protected SSE | 128 | 8 s | 2,089.13 | 227,715 | 71.87 ms | 562 / 17,414 (HTTP 429) |
+| Protected SSE | 192 | 8 s | 2,385.09 | 259,975 | 93.86 ms | 14,841 / 34,066 (HTTP 429) |
+
+Throughput includes the time to finish in-flight requests. P95 covers
+successful requests.
 
 ## Community & License
 

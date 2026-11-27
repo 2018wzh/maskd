@@ -4,7 +4,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::{Context, Result};
-use axum::{body::Body, extract::State as AxState, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+use axum::{body::Body, extract::{ConnectInfo, State as AxState}, http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
@@ -25,10 +25,12 @@ use maskd_store::{AdminUserRecord, KeySelectorRecord, MaskdStore};
 use maskd_vault::VaultService;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::time::{Duration, Instant};
+use tower::Layer;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -457,7 +459,7 @@ async fn run_server(cfg: MaskdConfig) -> Result<()> {
 
         let mut p_rx = shutdown_rx.clone();
         let proxy_fut = async move {
-            axum::serve(proxy_listener, proxy_app)
+            axum::serve(proxy_listener, proxy_app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
                     let _ = p_rx.changed().await;
                 })
@@ -475,7 +477,7 @@ async fn run_server(cfg: MaskdConfig) -> Result<()> {
         tokio::try_join!(proxy_fut, admin_fut)?;
     } else {
         tracing::info!(addr = %proxy_listen, "maskd proxy listening");
-        axum::serve(proxy_listener, proxy_app)
+        axum::serve(proxy_listener, proxy_app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.changed().await;
             })
@@ -491,17 +493,16 @@ async fn serve_tls_loop(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     loop {
-        let tcp = tokio::select! {
+        let (tcp, peer) = tokio::select! {
             res = listener.accept() => {
-                let (tcp, _) = res?;
-                tcp
+                res?
             }
             _ = shutdown_rx.changed() => {
                 break;
             }
         };
         let acc = acceptor.clone();
-        let svc = app.clone();
+        let svc = Extension(ConnectInfo(peer)).layer(app.clone());
         tokio::spawn(async move {
             match acc.accept(tcp).await {
                 Ok(tls_stream) => {
@@ -745,7 +746,7 @@ async fn run_benchmarks(
                     }))
                     .into_response();
                 }
-                // Generate 120 SSE tokens (~1200 bytes) per stream for 100-stream ~10K tok/s forwarding test
+                // Generate 120 SSE text events per stream for the forwarding benchmark.
                 let mut chunks = Vec::new();
                 for i in 0..120 {
                     let ev = serde_json::json!({"choices":[{"index":0,"delta":{"content": format!("tok{i} ")}}]});
@@ -927,7 +928,7 @@ async fn run_benchmarks(
         );
     }
 
-    // L4: 100 Concurrent Active SSE Streams (~12,000 streamed tokens) through Protected Path
+    // L4: 100 concurrent protected SSE streams with 120 events each.
     let t_s = Instant::now();
     let mut s_futs = Vec::with_capacity(100);
     for i in 0..100 {
@@ -954,11 +955,11 @@ async fn run_benchmarks(
         f.await?;
     }
     let s_dur = t_s.elapsed();
-    let total_sse_tokens = 100 * 120;
+    let total_sse_events = 100 * 120;
     println!(
-        "[L4 100 Concurrent SSE Streams] {total_sse_tokens} events restored in {:.2}ms ({:.0} tok/s)",
+        "[L4 100 Concurrent SSE Streams] {total_sse_events} events restored in {:.2}ms ({:.0} events/s)",
         s_dur.as_secs_f64() * 1000.0,
-        total_sse_tokens as f64 / s_dur.as_secs_f64()
+        total_sse_events as f64 / s_dur.as_secs_f64()
     );
 
     // L5: Fail-Closed Checks (413 Oversized, 403 Unknown Route, 400 Conflicting Auth)

@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `maskd`!
 
 ## Prerequisites
 
-- **Rust**: `1.82+` (`cargo`, `clippy`, `rustfmt`)
+- **Rust** `1.100+` (2024 Edition, with `cargo`, `clippy`, and `rustfmt`)
 - **C++ Worker**: `cmake >= 3.16`, GCC/Clang with C++17 support, `git`, and OpenSSL dev headers (`libssl-dev`)
 - **Optional (Admin UI)**: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli`
 - **Optional (Postgres E2E)**: Docker or PostgreSQL 17+ (`MASKD_TEST_PG_URL`)

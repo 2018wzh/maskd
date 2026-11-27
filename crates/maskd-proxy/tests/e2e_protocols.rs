@@ -18,6 +18,7 @@ use maskd_vault::VaultService;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use uuid::Uuid;
 
@@ -38,6 +39,16 @@ async fn spawn_mock_upstream() -> SocketAddr {
 }
 
 async fn mock_openai_chat(headers: HeaderMap, Json(body): Json<serde_json::Value>) -> impl IntoResponse {
+    assert!(headers["host"].to_str().unwrap().starts_with("mock-upstream.invalid:"));
+    let (ip, forwarded) = if headers.contains_key("x-expect-bypass") {
+        ("198.51.100.61", "for=198.51.100.61")
+    } else {
+        ("2001:db8::61", "for=\"[2001:db8::61]\"")
+    };
+    assert_eq!(headers["x-forwarded-for"], ip);
+    assert_eq!(headers["x-real-ip"], ip);
+    assert_eq!(headers["forwarded"], forwarded);
+    assert!(!headers.contains_key("cf-connecting-ip"));
     // Assert internal maskd headers stripped!
     assert!(headers.get("x-maskd-session").is_none());
     assert!(headers.get("x-privacy-session").is_none());
@@ -130,7 +141,11 @@ async fn mock_openai_responses(Json(body): Json<serde_json::Value>) -> impl Into
     }))
 }
 
-async fn mock_openai_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
+async fn mock_openai_ws(headers: HeaderMap, ws: WebSocketUpgrade) -> impl IntoResponse {
+    assert!(headers["host"].to_str().unwrap().starts_with("mock-upstream.invalid:"));
+    assert_eq!(headers["x-forwarded-for"], "198.51.100.62");
+    assert_eq!(headers["x-real-ip"], "198.51.100.62");
+    assert_eq!(headers["forwarded"], "for=198.51.100.62");
     ws.on_upgrade(|mut sock| async move {
         let mut last_alias = String::new();
         while let Some(Ok(WsMsg::Text(txt))) = sock.next().await {
@@ -226,9 +241,11 @@ async fn mock_anthropic_count(Json(body): Json<serde_json::Value>) -> impl IntoR
 
 async fn spawn_maskd_proxy(upstream: SocketAddr, selection: KeySelectionMode) -> (SocketAddr, maskd_proxy::ProxyState) {
     let dir = tempfile::tempdir().unwrap();
-    let dir_path = dir.keep();
     let mut cfg = MaskdConfig::default();
-    cfg.upstream.base_url = format!("http://{upstream}");
+    cfg.upstream.base_url = format!("http://mock-upstream.invalid:{}", upstream.port());
+    cfg.upstream.resolve.insert("mock-upstream.invalid".into(), upstream.ip());
+    cfg.upstream.forward_client_ip = true;
+    cfg.upstream.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap(), "192.0.2.0/24".parse().unwrap()];
     cfg.privacy.selection = selection;
     cfg.routes = vec![RouteConfig {
         name: "root".into(),
@@ -239,8 +256,8 @@ async fn spawn_maskd_proxy(upstream: SocketAddr, selection: KeySelectionMode) ->
     }];
     cfg.store = StoreConfig {
         kind: StoreKind::Sqlite,
-        sqlite_core_path: dir_path.join("core.db"),
-        sqlite_stats_path: dir_path.join("stats.db"),
+        sqlite_core_path: dir.path().join("core.db"),
+        sqlite_stats_path: dir.path().join("stats.db"),
         postgres_url: None,
         postgres_max_pool_size: 4,
         sqlite_group_commit_ms: 0,
@@ -264,7 +281,10 @@ async fn spawn_maskd_proxy(upstream: SocketAddr, selection: KeySelectionMode) ->
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        let _dir = dir;
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
     });
     (addr, state)
 }
@@ -298,6 +318,9 @@ async fn e2e_openai_chat_sse_tool_json_escaping_and_allowlist_bypass() {
         .post(format!("http://{proxy}/v1/chat/completions"))
         .header("authorization", "Bearer sk-unlisted-bypass")
         .header("x-expect-bypass", "1")
+        .header("x-forwarded-for", "203.0.113.99, 198.51.100.61")
+        .header("x-forwarded-for", "192.0.2.5")
+        .header("cf-connecting-ip", "203.0.113.99")
         .json(&serde_json::json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "raw 13800138000"}]
@@ -314,6 +337,8 @@ async fn e2e_openai_chat_sse_tool_json_escaping_and_allowlist_bypass() {
         .post(format!("http://{proxy}/v1/chat/completions"))
         .header("authorization", "Bearer sk-protected-1")
         .header("x-maskd-session", "chat-sse-1")
+        .header("x-forwarded-for", "[2001:db8::61]:1234, 192.0.2.5")
+        .header("x-real-ip", "203.0.113.99")
         .json(&serde_json::json!({
             "model": "gpt-4o",
             "stream": true,
@@ -381,7 +406,12 @@ async fn e2e_responses_http_ws_steering_and_anthropic_thinking_replay() {
     assert_eq!(r2["id"], "resp_turn2");
 
     // 2. OpenAI Responses WebSocket create + mid-turn steering
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{proxy}/v1/responses"))
+    let mut request = format!("ws://{proxy}/v1/responses").into_client_request().unwrap();
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        "203.0.113.99, 198.51.100.62, 192.0.2.5".parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
         .await
         .unwrap();
     ws.send(TungMsg::Text(

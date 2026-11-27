@@ -371,7 +371,6 @@ fn verify_signed_headers(
 /// headers before forwarding masked upstream requests.
 pub fn strip_internal_headers(
     headers: &mut reqwest::header::HeaderMap,
-    trust_forwarded_for: bool,
     force_identity_encoding: bool,
 ) {
     let mut conn_listed: Vec<String> = Vec::new();
@@ -399,8 +398,6 @@ pub fn strip_internal_headers(
                 || s == "x-codex-turn-metadata"
                 || is_hop_by_hop_header(s)
                 || conn_listed.iter().any(|c| c == s)
-                || (!trust_forwarded_for
-                    && matches!(s, "x-forwarded-for" | "x-real-ip" | "forwarded"))
         })
         .cloned()
         .collect();
@@ -416,7 +413,7 @@ pub fn strip_internal_headers(
 }
 
 /// Sanitize headers on zero-copy bypass forwarding (preserves `content-length` and `content-encoding`).
-pub fn strip_bypass_headers(headers: &mut reqwest::header::HeaderMap, trust_forwarded_for: bool) {
+pub fn strip_bypass_headers(headers: &mut reqwest::header::HeaderMap) {
     let mut conn_listed: Vec<String> = Vec::new();
     for val in headers.get_all(reqwest::header::CONNECTION) {
         if let Ok(s) = val.to_str() {
@@ -436,8 +433,6 @@ pub fn strip_bypass_headers(headers: &mut reqwest::header::HeaderMap, trust_forw
             s == "host"
                 || is_hop_by_hop_header(s)
                 || conn_listed.iter().any(|c| c == s)
-                || (!trust_forwarded_for
-                    && matches!(s, "x-forwarded-for" | "x-real-ip" | "forwarded"))
         })
         .cloned()
         .collect();

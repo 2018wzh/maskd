@@ -275,7 +275,7 @@ impl ManagedWorker {
                 }
                 continue;
             }
-            let gen = self.worker_gen;
+            let generation = self.worker_gen;
             let task_id = self.next_task_id;
             self.next_task_id += 1;
 
@@ -283,7 +283,7 @@ impl ManagedWorker {
                 let slot = self.shm.slot_mut();
                 slot.magic = SHM_MAGIC;
                 slot.abi_version = SHM_ABI_VERSION;
-                slot.worker_gen = gen;
+                slot.worker_gen = generation;
                 slot.task_id = task_id;
                 slot.n_tokens = token_ids.len() as u32;
                 slot.n_classes = NUM_OPF_CLASSES as u32;
@@ -295,7 +295,7 @@ impl ManagedWorker {
             let req = UdsControlFrame {
                 magic: SHM_MAGIC,
                 n_tokens: token_ids.len() as u32,
-                worker_gen: gen,
+                worker_gen: generation,
                 task_id,
                 status: 0,
                 flags: 0,
@@ -359,7 +359,7 @@ impl ManagedWorker {
             std::sync::atomic::fence(Ordering::Acquire);
 
             if resp.magic != SHM_MAGIC
-                || resp.worker_gen != gen
+                || resp.worker_gen != generation
                 || resp.task_id != task_id
                 || resp.status != 0
             {
