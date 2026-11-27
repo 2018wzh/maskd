@@ -1,4 +1,4 @@
-name: Inspect GHCR v0.2.0 access
+name: Publish CUDA GHCR v0.2.0
 on:
   push:
     branches:
@@ -7,46 +7,51 @@ permissions:
   contents: read
   packages: write
 jobs:
-  access:
+  cuda:
     runs-on: ubuntu-latest
     env:
-      REGISTRY_TOKEN: ${{ github.token }}
+      REF: ghcr.io/2018wzh/maskd-cuda:v0.2.0
+      SOURCE_REVISION: bd51cd2965118443b543699413832bfccf262c03
     steps:
-      - name: Inspect package access without writing registry data
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.2.0
+          persist-credentials: false
+      - name: Verify release checkout
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+      - name: Prepare isolated builder
         run: |
-          python3 - <<'PY'
-          import base64, json, os
-          from urllib.error import HTTPError
-          from urllib.parse import urlencode
-          from urllib.request import Request, urlopen
-          user = os.environ['GITHUB_ACTOR']
-          token = os.environ['REGISTRY_TOKEN']
-          basic = base64.b64encode(f'{user}:{token}'.encode()).decode()
-          def read(url, headers):
-              try:
-                  with urlopen(Request(url, headers=headers), timeout=12) as response:
-                      return response.status, json.load(response)
-              except HTTPError as err:
-                  return err.code, {}
-          for name in ('maskd','maskd-cuda'):
-              repo = '2018wzh/'+name
-              metadata, body = read('https://api.github.com/users/2018wzh/packages/container/'+name,
-                                    {'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json'})
-              print(name, 'package', metadata, 'visibility', body.get('visibility'),
-                    'linked repository', (body.get('repository') or {}).get('full_name'))
-              status, body = read('https://ghcr.io/token?'+urlencode(
-                  {'service':'ghcr.io','scope':f'repository:{repo}:pull,push'}),
-                  {'Authorization':'Basic '+basic})
-              print(name, 'registry auth', status)
-              if status != 200:
-                  continue
-              access = body['token']
-              parts = access.split('.')
-              if len(parts)==3:
-                  section = parts[1]+'='*(-len(parts[1]) % 4)
-                  print(name,'registry grants',json.loads(base64.urlsafe_b64decode(section)).get('access'))
-              h={'Authorization':'Bearer '+access,'Accept':'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json'}
-              status, body = read(f'https://ghcr.io/v2/{repo}/manifests/v0.2.0', h)
-              print(name, 'manifest v0.2.0', status)
-          PY
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          docker buildx create --name maskd-cuda-release --driver docker-container --use
+      - name: Build and smoke test the CUDA image
+        run: |
+          set -euo pipefail
+          cp deploy/Dockerfile.cuda "$RUNNER_TEMP/CUDA.Dockerfile"
+          printf '\nRUN ["/usr/local/bin/maskd", "--version"]\n' >> "$RUNNER_TEMP/CUDA.Dockerfile"
+          docker buildx build --platform linux/amd64 --file "$RUNNER_TEMP/CUDA.Dockerfile" \
+            --provenance=false --sbom=false --output type=cacheonly .
+      - name: Publish the OCI manifest under the release tag
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect "$REF" >/dev/null 2>&1; then
+            echo "Version tag already exists: $REF" >&2
+            exit 1
+          fi
+          for attempt in 1 2; do
+            printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            if docker buildx build --platform linux/amd64 --file "$RUNNER_TEMP/CUDA.Dockerfile" \
+              --tag "$REF" --provenance=false --sbom=false \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$SOURCE_REVISION" \
+              --label "org.opencontainers.image.version=v0.2.0" \
+              --output type=image,push=true,oci-mediatypes=true .; then
+              docker buildx imagetools inspect "$REF"
+              printf '%s\n' "$REF" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
 
