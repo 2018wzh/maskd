@@ -40,6 +40,7 @@ jobs:
           cp worker/opf-worker/build/opf-worker "$PKG_DIR/bin/"
           find worker/opf-worker/build -type f,l -name 'libggml*.so*' -exec cp -a {} "$PKG_DIR/lib/" \;
           cp configs/*.yaml "$PKG_DIR/configs/"
+          cp -r docs "$PKG_DIR/"
           cp README.md LICENSE CHANGELOG.md "$PKG_DIR/"
           tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
           sha256sum "${PKG_DIR}.tar.gz" > SHA256SUMS.txt

@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-27
+
+### Changed
+- Restructured `README.md` with clear onboarding paths (release binaries, Docker/Compose, source builds), client setup guides, configuration reference, CLI/HTTP endpoint tables, and concise performance highlights.
+- Extracted detailed multi-environment benchmark tables and methodology into `docs/benchmarks.md`.
+- Synchronized workspace and `maskd-admin-ui` crate versions to `0.2.1` to match release tags.
+
+## [0.2.0] - 2026-11-27
+
+### Added
+- **Upstream SNI / IP Split (`upstream.resolve`)**: Pin upstream dial IPv4/IPv6 addresses per hostname while preserving HTTP `Host` authority, TLS SNI, and certificate verification across HTTP, SSE, and WebSockets.
+- **Trusted Client IP Forwarding (`upstream.forward_client_ip` & `upstream.trusted_proxies`)**: Right-to-left `X-Forwarded-For` resolution through configured proxy CIDRs with `X-Forwarded-For`, `X-Real-IP`, and `Forwarded` emission across HTTP/SSE and OpenAI Responses WebSocket handshakes.
+- Synthetic TLS and live public HTTPS benchmark measurements on EC2 `c5.large` and WSL2.
+
+### Changed
+- **BREAKING**: Upgraded Rust workspace to Edition 2024 with MSRV `1.100`.
+- **BREAKING**: Replaced `trust_forwarded_for` with `upstream.forward_client_ip` and `upstream.trusted_proxies`.
+
+### Fixed
+- Resolved Rust 1.100 Clippy lints and Cargo manifest warnings in CI.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added
