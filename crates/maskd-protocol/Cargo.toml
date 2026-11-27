@@ -1,0 +1,21 @@
+[package]
+name = "maskd-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-crypto.workspace = true
+maskd-vault.workspace = true
+bytes.workspace = true
+memchr.workspace = true
+smallvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

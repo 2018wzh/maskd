@@ -1,0 +1,52 @@
+[package]
+name = "maskd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maskd"
+path = "src/main.rs"
+
+[dependencies]
+maskd-core.workspace = true
+maskd-crypto.workspace = true
+maskd-detect-core.workspace = true
+maskd-detect-cn.workspace = true
+maskd-detect-common.workspace = true
+maskd-detect-secrets.workspace = true
+maskd-detect-dict.workspace = true
+maskd-detect-opf.workspace = true
+maskd-store.workspace = true
+maskd-vault.workspace = true
+maskd-protocol.workspace = true
+maskd-proxy.workspace = true
+maskd-admin-types.workspace = true
+maskd-admin-api.workspace = true
+mimalloc.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+arc-swap.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+bytes.workspace = true
+base64.workspace = true
+tempfile.workspace = true

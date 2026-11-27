@@ -1,0 +1,309 @@
+/* Material Design 3 (MD3) Design Tokens & Components for maskd Admin Console */
+:root, [data-theme="light"] {
+  --md-sys-color-primary: #006494;
+  --md-sys-color-on-primary: #ffffff;
+  --md-sys-color-primary-container: #cbe6ff;
+  --md-sys-color-on-primary-container: #001e30;
+  --md-sys-color-secondary: #50606e;
+  --md-sys-color-on-secondary: #ffffff;
+  --md-sys-color-secondary-container: #d3e5f5;
+  --md-sys-color-on-secondary-container: #0c1d29;
+  --md-sys-color-tertiary: #1f6c4c;
+  --md-sys-color-tertiary-container: #a8f4cc;
+  --md-sys-color-on-tertiary-container: #002114;
+  --md-sys-color-error: #ba1a1a;
+  --md-sys-color-error-container: #ffdad6;
+  --md-sys-color-on-error-container: #410002;
+  --md-sys-color-surface: #f7f9fc;
+  --md-sys-color-surface-container-lowest: #ffffff;
+  --md-sys-color-surface-container-low: #f1f4f9;
+  --md-sys-color-surface-container: #ebeff5;
+  --md-sys-color-surface-container-high: #e6e9ef;
+  --md-sys-color-surface-container-highest: #e0e3e9;
+  --md-sys-color-on-surface: #181c20;
+  --md-sys-color-on-surface-variant: #41474d;
+  --md-sys-color-outline: #72787e;
+  --md-sys-color-outline-variant: #c1c7ce;
+  --md-elev-1: 0 1px 2px rgba(0,0,0,0.06), 0 1px 3px 1px rgba(0,0,0,0.04);
+  --md-elev-2: 0 2px 6px 2px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.08);
+}
+
+[data-theme="dark"] {
+  --md-sys-color-primary: #8ecdff;
+  --md-sys-color-on-primary: #00344f;
+  --md-sys-color-primary-container: #004b70;
+  --md-sys-color-on-primary-container: #cbe6ff;
+  --md-sys-color-secondary: #b7c9d9;
+  --md-sys-color-on-secondary: #22323f;
+  --md-sys-color-secondary-container: #394956;
+  --md-sys-color-on-secondary-container: #d3e5f5;
+  --md-sys-color-tertiary: #8cd8b1;
+  --md-sys-color-tertiary-container: #005237;
+  --md-sys-color-on-tertiary-container: #a8f4cc;
+  --md-sys-color-error: #ffb4ab;
+  --md-sys-color-error-container: #93000a;
+  --md-sys-color-on-error-container: #ffdad6;
+  --md-sys-color-surface: #101417;
+  --md-sys-color-surface-container-lowest: #0b0f12;
+  --md-sys-color-surface-container-low: #181c20;
+  --md-sys-color-surface-container: #1c2024;
+  --md-sys-color-surface-container-high: #272b2f;
+  --md-sys-color-surface-container-highest: #31353a;
+  --md-sys-color-on-surface: #e0e3e7;
+  --md-sys-color-on-surface-variant: #c1c7ce;
+  --md-sys-color-outline: #8b9198;
+  --md-sys-color-outline-variant: #41474d;
+  --md-elev-1: 0 1px 3px rgba(0,0,0,0.35);
+  --md-elev-2: 0 3px 8px rgba(0,0,0,0.45);
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100vh;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  font-family: "Inter", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.md3-shell {
+  display: flex;
+  min-height: 100vh;
+}
+
+/* MD3 Navigation Rail */
+.md3-rail {
+  width: 92px;
+  background: var(--md-sys-color-surface-container-low);
+  border-right: 1px solid var(--md-sys-color-outline-variant);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 8px;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.md3-brand {
+  width: 52px; height: 52px;
+  border-radius: 16px;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 16px; letter-spacing: -0.5px;
+  margin-bottom: 12px;
+}
+
+.md3-nav-item {
+  width: 100%;
+  background: transparent; border: none; color: var(--md-sys-color-on-surface-variant);
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 6px 0; cursor: pointer; font-size: 11px; font-weight: 500;
+}
+
+.md3-nav-pill {
+  width: 56px; height: 32px; border-radius: 16px;
+  display: flex; align-items: center; justify-content: center;
+  transition: background-color 0.15s ease;
+  font-size: 15px;
+}
+
+.md3-nav-item:hover .md3-nav-pill {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.md3-nav-item.active {
+  color: var(--md-sys-color-on-surface); font-weight: 700;
+}
+
+.md3-nav-item.active .md3-nav-pill {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.md3-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.md3-topbar {
+  height: 64px;
+  padding: 0 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface);
+  position: sticky; top: 0; z-index: 10;
+}
+
+.md3-topbar h1 {
+  font-size: 20px; font-weight: 600; margin: 0;
+}
+
+.md3-content {
+  padding: 24px 28px 48px;
+  max-width: 1440px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.md3-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+}
+
+.md3-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 16px;
+}
+
+.md3-card {
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: var(--md-elev-1);
+}
+
+.md3-card-tonal {
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: 16px;
+  padding: 20px;
+}
+
+.md3-metric-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.md3-metric-value {
+  font-size: 30px;
+  font-weight: 700;
+  margin-top: 6px;
+  color: var(--md-sys-color-on-surface);
+}
+
+.md3-metric-sub {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  margin-top: 4px;
+}
+
+.md3-btn {
+  height: 40px; padding: 0 20px; border-radius: 20px; border: none;
+  font-size: 14px; font-weight: 600; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 8px;
+  transition: filter 0.15s ease, transform 0.05s ease;
+}
+.md3-btn:active { transform: scale(0.98); }
+
+.md3-btn-filled {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+.md3-btn-tonal {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+.md3-btn-outlined {
+  background: transparent;
+  border: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-primary);
+}
+.md3-btn-danger {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.md3-input, .md3-textarea, .md3-select {
+  width: 100%;
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 14px;
+  font-family: inherit;
+}
+.md3-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  min-height: 180px;
+  resize: vertical;
+}
+
+.md3-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.md3-table th {
+  text-align: left;
+  padding: 10px 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  font-weight: 600;
+}
+.md3-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--md-sys-color-surface-container-high);
+  vertical-align: middle;
+}
+
+.md3-chip {
+  display: inline-flex; align-items: center;
+  padding: 3px 10px; border-radius: 8px;
+  font-size: 12px; font-weight: 600;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+}
+.md3-chip-ok {
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+.md3-chip-warn {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+.md3-chip-primary {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.md3-snackbar {
+  position: fixed; bottom: 24px; right: 24px;
+  background: var(--md-sys-color-on-surface);
+  color: var(--md-sys-color-surface);
+  padding: 12px 20px; border-radius: 12px;
+  box-shadow: var(--md-elev-2);
+  font-size: 14px; z-index: 100;
+}
+
+.md3-login-wrap {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  background: var(--md-sys-color-surface-container-low);
+}
+.md3-login-card {
+  width: 380px; padding: 32px; border-radius: 28px;
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  box-shadow: var(--md-elev-2);
+  display: flex; flex-direction: column; gap: 16px;
+}
+
+.md3-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.md3-col { display: flex; flex-direction: column; gap: 10px; }
+.md3-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

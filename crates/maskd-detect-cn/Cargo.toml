@@ -1,0 +1,12 @@
+[package]
+name = "maskd-detect-cn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-detect-core.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+memchr.workspace = true

@@ -1,0 +1,84 @@
+schema_version: 1
+mode: local
+listen: "127.0.0.1:8787"
+admin:
+  enabled: true
+  listen: "127.0.0.1:8788"
+  bootstrap_secret_env: MASKD_ADMIN_BOOTSTRAP
+upstream:
+  id: local-upstream
+  base_url: "https://api.anthropic.com"
+  timeout_ms: 1800000
+  follow_redirects: false
+routes:
+  - name: anthropic
+    prefix: /anthropic
+    upstream: "https://api.anthropic.com"
+    protocol: anthropic_messages
+    policy: default
+  - name: openai
+    prefix: /openai
+    upstream: "https://api.openai.com"
+    policy: default
+  - name: gemini
+    prefix: /gemini
+    upstream: "https://generativelanguage.googleapis.com"
+    protocol: gemini_native
+    policy: default
+passthrough_paths:
+  - /v1/models
+  - /v1/models/*
+  - /v1beta/models
+  - /v1beta/models/*
+privacy:
+  selection: all
+  session_header: X-Maskd-Session
+  missing_session: local_sticky
+  tool_args_restore_mode: streaming_escape
+  placeholder:
+    prefix: "__MASKD_"
+    suffix: "__"
+    id_len: 10
+    inject_system_hint: false
+session:
+  idle_ttl_secs: 86400
+  absolute_ttl_secs: 604800
+  master_key_env: MASKD_MASTER_KEY
+store:
+  kind: sqlite
+  sqlite_core_path: ./data/core.db
+  sqlite_stats_path: ./data/stats.db
+  sqlite_group_commit_ms: 1
+inference:
+  enabled: true
+  worker_bin: ./worker/opf-worker/build/opf-worker
+  model_dir: ./models/privacy-filter
+  gguf_filename: privacy-filter-q8.gguf
+  device: auto
+  normal_workers: 1
+  bulk_workers: 1
+  bulk_threshold_tokens: 32768
+  threads_per_worker: 8
+  window_tokens: 4096
+  context_tokens_per_side: 1024
+  queue_deadline_ms: 2000
+limits:
+  max_scan_tokens: 2097152
+  max_decoded_text_bytes: 67108864
+  max_body_bytes: 268435456
+  max_json_depth: 64
+  max_json_nodes: 200000
+  max_active_response_streams: 100
+  request_memory_budget_bytes: 2147483648
+  response_memory_budget_bytes: 268435456
+  max_restored_response_bytes: 134217728
+policies:
+  default:
+    enable_cn_rules: true
+    enable_common_rules: true
+    enable_secrets: true
+    enable_dict: true
+    enable_opf: true
+    timeout_ms: 10000
+    allowlist: ["example.com", "localhost"]
+    dictionary_terms: []

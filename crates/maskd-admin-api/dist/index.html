@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>maskd · 隐私遮蔽代理控制台</title>
+  <link rel="stylesheet" href="/assets/md3.css" />
+</head>
+<body>
+  <div id="main"></div>
+  <script type="module">
+    import init from '/assets/maskd-admin-ui.js';
+    init().catch(err => {
+      document.getElementById('main').innerHTML =
+        `<div style="padding:32px;font-family:system-ui"><h2>maskd Admin UI</h2><p>Embedded WASM bundle is not built yet. Run <code>./scripts/build-ui.sh</code> before rebuilding <code>maskd</code>.</p><pre>${err}</pre></div>`;
+    });
+  </script>
+</body>
+</html>

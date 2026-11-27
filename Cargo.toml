@@ -1,0 +1,138 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/maskd-core",
+    "crates/maskd-crypto",
+    "crates/maskd-store",
+    "crates/maskd-vault",
+    "crates/maskd-detect-core",
+    "crates/maskd-detect-cn",
+    "crates/maskd-detect-common",
+    "crates/maskd-detect-secrets",
+    "crates/maskd-detect-dict",
+    "crates/maskd-detect-opf",
+    "crates/maskd-protocol",
+    "crates/maskd-proxy",
+    "crates/maskd-admin-types",
+    "crates/maskd-admin-api",
+    "crates/maskd-cli",
+]
+exclude = ["crates/maskd-admin-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "High-performance transparent LLM privacy reverse proxy in Rust with reversible vault and process-isolated OPF inference"
+homepage = "https://github.com/2018wzh/maskd"
+repository = "https://github.com/2018wzh/maskd"
+keywords = ["llm", "privacy", "proxy", "pii", "security"]
+categories = ["network-programming", "web-programming::http-server"]
+
+[workspace.dependencies]
+# Async & HTTP
+tokio = { version = "1.54", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+hyper = { version = "1.13", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+tower = { version = "0.5", features = ["full"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "set-header"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "gzip", "brotli", "deflate", "zstd"] }
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+flate2 = "1.1"
+brotli = "9.1"
+zstd = "0.14"
+futures-util = "0.3"
+http-body-util = "0.1"
+
+# Performance & Concurrency
+mimalloc = "0.1"
+bytes = "1.12"
+smallvec = { version = "1.16", features = ["serde"] }
+arrayvec = "0.7"
+memchr = "2.8"
+dashmap = "6.2"
+arc-swap = "1.9"
+moka = { version = "0.12", features = ["future", "sync"] }
+rayon = "1.12"
+parking_lot = "0.12"
+bytemuck = { version = "1.22", features = ["derive"] }
+half = { version = "2.7", features = ["bytemuck"] }
+
+# Serialization & Config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+serde_yaml = "0.9"
+uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+base64 = "0.23"
+hex = "0.4"
+
+# Crypto
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+blake3 = "1.8"
+argon2 = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+rand = "0.8"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-chrono-0_4", "with-serde_json-1"] }
+deadpool-postgres = "0.14"
+
+# Detection & ML
+regex = "1.11"
+aho-corasick = "1.1"
+daachorse = "1.0"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+libc = "0.2"
+
+# Observability & CLI & Admin
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+prometheus-client = "0.23"
+clap = { version = "4.5", features = ["derive", "env"] }
+rust-embed = "8.5"
+mime_guess = "2.0"
+dioxus = { version = "0.7", features = ["web"] }
+
+# Testing
+proptest = "1.6"
+tempfile = "3.15"
+
+# Internal crates
+maskd-core = { path = "crates/maskd-core" }
+maskd-crypto = { path = "crates/maskd-crypto" }
+maskd-detect-core = { path = "crates/maskd-detect-core" }
+maskd-detect-cn = { path = "crates/maskd-detect-cn" }
+maskd-detect-common = { path = "crates/maskd-detect-common" }
+maskd-detect-secrets = { path = "crates/maskd-detect-secrets" }
+maskd-detect-dict = { path = "crates/maskd-detect-dict" }
+maskd-detect-opf = { path = "crates/maskd-detect-opf" }
+maskd-store = { path = "crates/maskd-store" }
+maskd-vault = { path = "crates/maskd-vault" }
+maskd-protocol = { path = "crates/maskd-protocol" }
+maskd-proxy = { path = "crates/maskd-proxy" }
+maskd-admin-types = { path = "crates/maskd-admin-types" }
+maskd-admin-api = { path = "crates/maskd-admin-api" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

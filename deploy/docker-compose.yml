@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${MASKD_PG_PASSWORD:-maskd-change-me}
+      POSTGRES_DB: maskd
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  maskd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.cpu
+    restart: unless-stopped
+    stop_grace_period: 15s
+    shm_size: "256m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    environment:
+      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY}
+      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:-maskd-admin}
+    volumes:
+      - ../configs/serve.docker.yaml:/etc/maskd/config.yaml:ro
+      - ../models:/models:ro
+    command: ["serve", "--config", "/etc/maskd/config.yaml"]
+
+  # Unified CUDA profile (`maskd` + CUDA `opf-worker` inside one container).
+  # For hosts with NVIDIA Container Toolkit (`--gpus all`), add `deploy.resources.reservations.devices`.
+  # For hosts without CDI (explicit device + driver mount), see README.md GPU run flags.
+  maskd-cuda:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.cuda
+    profiles: ["gpu"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    shm_size: "256m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    environment:
+      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY}
+      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:-maskd-admin}
+    volumes:
+      - ../configs/serve.docker.yaml:/etc/maskd/config.yaml:ro
+      - ../models:/models:ro
+    command: ["serve", "--config", "/etc/maskd/config.yaml"]
+
+volumes:
+  pg_data:

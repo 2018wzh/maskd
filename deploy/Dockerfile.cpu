@@ -1,0 +1,26 @@
+# Multi-stage CPU AVX2 production image for maskd + opf-worker
+FROM rust:bookworm AS rust-builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cargo build --release --bin maskd
+
+FROM debian:bookworm-slim AS cpp-builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake make g++ git ca-certificates libgomp1 && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY worker/opf-worker /src/worker/opf-worker
+RUN cmake -B /build -S /src/worker/opf-worker -DCMAKE_BUILD_TYPE=Release -DOPF_PORTABLE=ON && \
+    cmake --build /build --target opf-worker -j $(nproc) && \
+    mkdir -p /out-libs && \
+    find /build -type f,l -name 'libggml*.so*' -exec cp -a {} /out-libs/ \;
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgomp1 && rm -rf /var/lib/apt/lists/* && \
+    useradd -r -u 10001 maskd
+COPY --from=rust-builder /src/target/release/maskd /usr/local/bin/maskd
+COPY --from=cpp-builder /build/opf-worker /usr/local/bin/opf-worker
+COPY --from=cpp-builder /out-libs/ /usr/local/lib/
+RUN ldconfig
+USER 10001
+EXPOSE 8443 8787 8788 9090
+ENTRYPOINT ["/usr/local/bin/maskd"]

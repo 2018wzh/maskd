@@ -1,0 +1,32 @@
+[package]
+name = "maskd-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-crypto.workspace = true
+maskd-store.workspace = true
+bytes.workspace = true
+memchr.workspace = true
+arrayvec.workspace = true
+smallvec.workspace = true
+aho-corasick.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+subtle.workspace = true
+hex.workspace = true
+tokio.workspace = true
+moka.workspace = true
+regex.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

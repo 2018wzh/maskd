@@ -1,0 +1,23 @@
+[package]
+name = "maskd-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-crypto.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+dashmap.workspace = true
+moka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+rand.workspace = true

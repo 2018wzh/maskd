@@ -1,0 +1,44 @@
+# Unified multi-stage CUDA production image bundling `maskd` + CUDA `opf-worker` (Tesla P4 sm_61 / L4 sm_89)
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS cuda-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake g++ ninja-build git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY worker/opf-worker /src/worker/opf-worker
+
+# Build CUDA opf-worker, pf-cli, and pf-bench with GGML_CUDA_NO_VMM=ON (configured in privacy-filter.cpp)
+RUN cmake -B /build -S /src/worker/opf-worker -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DOPF_CUDA=ON \
+    -DOPF_PORTABLE=ON \
+    -DCMAKE_CUDA_ARCHITECTURES="61;89" && \
+    cmake --build /build --target opf-worker pf-cli pf-bench -j $(nproc) && \
+    mkdir -p /out-bin /out-libs && \
+    cp /build/opf-worker /out-bin/ && \
+    find /build -maxdepth 5 -type f \( -name 'pf-cli' -o -name 'pf-bench' \) -exec cp {} /out-bin/ \; && \
+    find /build -type f,l -name 'libggml*.so*' -exec cp -a {} /out-libs/ \;
+
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS rust-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl build-essential cmake g++ pkg-config libssl-dev ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /src
+COPY . .
+RUN cargo build --release --bin maskd
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -r -u 10001 maskd
+COPY --from=rust-builder /src/target/release/maskd /usr/local/bin/maskd
+COPY --from=cuda-builder /out-bin/ /usr/local/bin/
+COPY --from=cuda-builder /out-libs/ /usr/local/lib/
+RUN ldconfig
+USER 10001
+EXPOSE 8443 8787 8788 9090
+ENTRYPOINT ["/usr/local/bin/maskd"]

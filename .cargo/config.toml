@@ -1,0 +1,4 @@
+# Enables AVX2/FMA optimizations for modern x86_64 servers.
+# Override with `RUSTFLAGS=""` when compiling for older x86_64 CPUs.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=haswell"]

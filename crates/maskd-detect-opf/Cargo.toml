@@ -1,0 +1,26 @@
+[package]
+name = "maskd-detect-opf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-crypto.workspace = true
+maskd-detect-core.workspace = true
+maskd-detect-cn.workspace = true
+maskd-detect-common.workspace = true
+maskd-detect-secrets.workspace = true
+maskd-detect-dict.workspace = true
+tokio.workspace = true
+rayon.workspace = true
+moka.workspace = true
+tokenizers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+blake3.workspace = true
+libc.workspace = true
+uuid.workspace = true
+tracing.workspace = true

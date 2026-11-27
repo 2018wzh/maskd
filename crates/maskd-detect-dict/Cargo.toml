@@ -1,0 +1,11 @@
+[package]
+name = "maskd-detect-dict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+maskd-detect-core.workspace = true
+daachorse.workspace = true
+arc-swap.workspace = true

@@ -1,0 +1,15 @@
+**/target
+models
+data
+.git
+worker/opf-worker/build
+worker/opf-worker/build-cuda
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+certs
+*.key
+*.pem

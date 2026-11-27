@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Publish Linux x86_64 Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ git ninja-build pkg-config libssl-dev
+
+      - name: Build portable Linux x86_64 maskd binary
+        env:
+          RUSTFLAGS: ""
+        run: cargo build --release --bin maskd
+
+      - name: Build portable C++ opf-worker
+        run: |
+          cmake -B worker/opf-worker/build -S worker/opf-worker -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPF_PORTABLE=ON
+          cmake --build worker/opf-worker/build --target opf-worker -j $(nproc)
+
+      - name: Package release archive
+        run: |
+          PKG_DIR="maskd-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "$PKG_DIR/bin" "$PKG_DIR/lib" "$PKG_DIR/configs"
+          cp target/release/maskd "$PKG_DIR/bin/"
+          cp worker/opf-worker/build/opf-worker "$PKG_DIR/bin/"
+          find worker/opf-worker/build -type f,l -name 'libggml*.so*' -exec cp -a {} "$PKG_DIR/lib/" \;
+          cp configs/*.yaml "$PKG_DIR/configs/"
+          cp README.md LICENSE CHANGELOG.md "$PKG_DIR/"
+          tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+          sha256sum "${PKG_DIR}.tar.gz" > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            maskd-*-linux-x86_64.tar.gz
+            SHA256SUMS.txt

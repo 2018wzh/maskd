@@ -1,0 +1,12 @@
+[package]
+name = "maskd-detect-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+maskd-core.workspace = true
+serde.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+tokio.workspace = true
