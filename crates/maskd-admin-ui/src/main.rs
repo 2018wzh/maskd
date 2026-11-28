@@ -3,6 +3,7 @@
 //! Windows/Linux/macOS desktop applications (`--no-default-features --features desktop`).
 
 mod api;
+mod policies;
 
 use api::{AuthContext, ApiError};
 use dioxus::prelude::*;
@@ -127,7 +128,7 @@ fn format_protocol_label(proto: &str) -> &'static str {
     }
 }
 
-fn short_rfc3339_time(ts: &str) -> String {
+pub(crate) fn short_rfc3339_time(ts: &str) -> String {
     if let Some((_, time_part)) = ts.split_once('T') {
         let clean = time_part.split('.').next().unwrap_or(time_part);
         return clean.trim_end_matches('Z').to_string();
@@ -161,7 +162,6 @@ const ICON_MOON: &str = "M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0
 const ICON_LOCK: &str = "M18 8h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zM9 6a3 3 0 0 1 6 0v2H9V6zm3 11a2 2 0 1 1 2-2 2 2 0 0 1-2 2z";
 const ICON_LOGOUT: &str = "M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4V5z";
 const ICON_REFRESH: &str = "M17.65 6.35A7.958 7.958 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
-const ICON_SPARKLES: &str = "M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z";
 const ICON_EYE: &str = "M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17a5 5 0 1 1 5-5 5 5 0 0 1-5 5zm0-8a3 3 0 1 0 3 3 3 3 0 0 0-3-3z";
 
 #[component]
@@ -394,7 +394,6 @@ fn App() -> Element {
                                     }
                                 },
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
                             }
                         },
                         NavTab::Keys => rsx! {
@@ -405,7 +404,7 @@ fn App() -> Element {
                             }
                         },
                         NavTab::Policies => rsx! {
-                            PoliciesPage {
+                            policies::PoliciesPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
                                 on_msg: move |m| snackbar.set(Some(m)),
@@ -817,11 +816,9 @@ fn OverviewPage(
     refresh_mode: RefreshMode,
     on_sync: EventHandler<(bool, String)>,
     on_unauth: EventHandler<String>,
-    on_msg: EventHandler<String>,
 ) -> Element {
     let mut overview = use_signal(|| Option::<AdminOverviewDto>::None);
     let mut diags = use_signal(Vec::<RequestDiagDto>::new);
-    let mut seeding = use_signal(|| false);
     let mut manual_tick = use_signal(|| 0u64);
 
     let auth_poll = auth.clone();
@@ -857,29 +854,6 @@ fn OverviewPage(
             }
         });
     });
-
-    let auth_seed = auth.clone();
-    let trigger_seed = move |_| {
-        if seeding() {
-            return;
-        }
-        seeding.set(true);
-        let ctx = auth_seed.clone();
-        spawn(async move {
-            match api::post_empty_json::<DemoSeedResp>(&ctx, "/admin/v1/demo/seed", true).await {
-                Ok(res) => {
-                    on_msg.call(format!(
-                        "已生成演示数据：{} 条请求、{} 个 Key、{} 个会话、{} 条审计",
-                        res.requests_seeded, res.keys_seeded, res.sessions_seeded, res.audits_seeded
-                    ));
-                    manual_tick.set(manual_tick() + 1);
-                }
-                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                Err(e) => on_msg.call(format!("生成演示数据失败: {e}")),
-            }
-            seeding.set(false);
-        });
-    };
 
     let Some(ov) = overview() else {
         return rsx! {
@@ -938,13 +912,6 @@ fn OverviewPage(
             }
             div { class: "md3-row",
                 button {
-                    class: "md3-btn md3-btn-tonal md3-btn-sm",
-                    disabled: seeding(),
-                    onclick: trigger_seed,
-                    Icon { path: ICON_SPARKLES, size: 16 }
-                    if seeding() { "生成中..." } else { "生成演示数据" }
-                }
-                button {
                     class: "md3-btn md3-btn-outlined md3-btn-sm",
                     onclick: move |_| manual_tick.set(manual_tick() + 1),
                     Icon { path: ICON_REFRESH, size: 16 }
@@ -1001,7 +968,7 @@ fn OverviewPage(
                 }
                 if diags().is_empty() {
                     div { class: "md3-card-tonal md3-body-small", style: "text-align:center;padding:48px 16px",
-                        "暂无请求遥测数据，点击上方「生成演示数据」即可预览完整图表。"
+                        "暂无实时请求遥测数据。将 Claude Code / OpenAI / Gemini 客户端指向 maskd 代理地址（如 http://127.0.0.1:8787）后，真实请求指标与图表将自动刷新。"
                     }
                 } else {
                     svg { view_box: "0 0 820 215", style: "width:100%;height:215px;display:block",
@@ -1400,126 +1367,6 @@ fn KeysPage(
                                             }
                                         },
                                         if k.enabled { "停用" } else { "启用" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn PoliciesPage(
-    auth: AuthContext,
-    on_unauth: EventHandler<String>,
-    on_msg: EventHandler<String>,
-) -> Element {
-    let mut yaml_text = use_signal(String::new);
-    let mut current_rev = use_signal(|| Option::<i64>::None);
-    let mut history = use_signal(Vec::<ConfigRevisionDto>::new);
-    let mut reload_tick = use_signal(|| 0u64);
-
-    let auth_load = auth.clone();
-    use_effect(move || {
-        let _ = reload_tick();
-        let ctx = auth_load.clone();
-        spawn(async move {
-            match api::get_json::<Vec<ConfigRevisionDto>>(&ctx, "/admin/v1/config/revisions").await
-            {
-                Ok(list) => {
-                    if let Some(first) = list.first() {
-                        current_rev.set(Some(first.revision));
-                        yaml_text.set(first.yaml_body.clone());
-                    }
-                    history.set(list);
-                }
-                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                Err(e) => on_msg.call(e.to_string()),
-            }
-        });
-    });
-
-    let auth_val = auth.clone();
-    let validate = move |_| {
-        let req = PolicyPublishReq {
-            expected_revision: current_rev(),
-            yaml_body: yaml_text(),
-        };
-        let ctx = auth_val.clone();
-        spawn(async move {
-            match api::post_json_empty(&ctx, "/admin/v1/config/validate", &req, true).await {
-                Ok(_) => on_msg.call("YAML 策略、路由冲突与内存预算校验通过".into()),
-                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                Err(e) => on_msg.call(format!("校验失败: {e}")),
-            }
-        });
-    };
-
-    let auth_pub = auth.clone();
-    let publish = move |_| {
-        let req = PolicyPublishReq {
-            expected_revision: current_rev(),
-            yaml_body: yaml_text(),
-        };
-        let ctx = auth_pub.clone();
-        spawn(async move {
-            match api::post_json::<PolicyPublishReq, ConfigRevisionDto>(
-                &ctx,
-                "/admin/v1/config/publish",
-                &req,
-                true,
-            )
-            .await
-            {
-                Ok(rev) => {
-                    on_msg.call(format!("策略 v{} 已原子发布并热切换生效", rev.revision));
-                    reload_tick.set(reload_tick() + 1);
-                }
-                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                Err(e) => on_msg.call(format!("发布失败: {e}")),
-            }
-        });
-    };
-
-    rsx! {
-        div { class: "md3-card-elevated",
-            div { class: "md3-row-between", style: "margin-bottom:14px",
-                div {
-                    h3 { class: "md3-title-medium", "策略编排与原子发布（当前 Revision: v{current_rev().unwrap_or(0)}）" }
-                    div { class: "md3-body-small", "支持 New API 同前缀多端点共存路由与在线热更新" }
-                }
-                div { class: "md3-row",
-                    button { class: "md3-btn md3-btn-outlined", onclick: validate, "预校验" }
-                    button { class: "md3-btn md3-btn-filled", onclick: publish, "原子发布" }
-                }
-            }
-            textarea {
-                class: "md3-textarea",
-                style: "min-height:320px",
-                value: "{yaml_text}",
-                oninput: move |e| yaml_text.set(e.value()),
-            }
-        }
-        div { class: "md3-card-elevated",
-            h3 { class: "md3-title-medium", style: "margin-bottom:12px", "历史配置修订" }
-            div { class: "md3-table-wrap",
-                table { class: "md3-table",
-                    thead { tr { th { "版本" } th { "发布者" } th { "SHA256" } th { "发布时间" } th { "操作" } } }
-                    tbody {
-                        for rev in history() {
-                            tr {
-                                td { class: "md3-mono", "v{rev.revision}" }
-                                td { "{rev.published_by}" }
-                                td { class: "md3-mono", "{&rev.sha256_hex[..16]}..." }
-                                td { class: "md3-mono", "{short_rfc3339_time(&rev.created_at)}" }
-                                td {
-                                    button {
-                                        class: "md3-btn md3-btn-tonal md3-btn-sm",
-                                        onclick: move |_| yaml_text.set(rev.yaml_body.clone()),
-                                        "载入编辑区"
                                     }
                                 }
                             }

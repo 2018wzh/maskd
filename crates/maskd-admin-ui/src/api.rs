@@ -228,32 +228,6 @@ mod transport {
         Ok(text)
     }
 
-    pub async fn post_empty_json<Resp: DeserializeOwned>(
-        auth: &AuthContext,
-        path: &str,
-        with_csrf: bool,
-    ) -> Result<Resp, ApiError> {
-        let resp = apply_headers(
-            gloo_net::http::Request::post(&auth.full_url(path)),
-            auth,
-            with_csrf,
-        )
-        .send()
-        .await
-        .map_err(|e| ApiError::Network(e.to_string()))?;
-        let status = resp.status();
-        if status == 401 {
-            return Err(ApiError::Unauthorized);
-        }
-        if !resp.ok() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http(status, text));
-        }
-        resp.json::<Resp>()
-            .await
-            .map_err(|e| ApiError::Network(format!("JSON 解析失败: {e}")))
-    }
-
     pub async fn post_empty(auth: &AuthContext, path: &str, with_csrf: bool) -> Result<(), ApiError> {
         let resp = apply_headers(
             gloo_net::http::Request::post(&auth.full_url(path)),
@@ -420,28 +394,6 @@ mod transport {
         Ok(text)
     }
 
-    pub async fn post_empty_json<Resp: DeserializeOwned>(
-        auth: &AuthContext,
-        path: &str,
-        with_csrf: bool,
-    ) -> Result<Resp, ApiError> {
-        let resp = apply_headers(client().post(auth.full_url(path)), auth, with_csrf)
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status == 401 {
-            return Err(ApiError::Unauthorized);
-        }
-        if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http(status, text));
-        }
-        resp.json::<Resp>()
-            .await
-            .map_err(|e| ApiError::Network(format!("JSON 解析失败: {e}")))
-    }
-
     pub async fn post_empty(auth: &AuthContext, path: &str, with_csrf: bool) -> Result<(), ApiError> {
         let resp = apply_headers(client().post(auth.full_url(path)), auth, with_csrf)
             .send()
@@ -497,6 +449,5 @@ mod transport {
 }
 
 pub use transport::{
-    delete_empty, get_json, patch_json_empty, post_empty, post_empty_json, post_json,
-    post_json_empty,
+    delete_empty, get_json, patch_json_empty, post_empty, post_json, post_json_empty,
 };

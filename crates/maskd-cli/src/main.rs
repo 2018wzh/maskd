@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
-use maskd_admin_api::{build_admin_router, ensure_bootstrap_admin, seed_demo_dataset, AdminState};
+use maskd_admin_api::{build_admin_router, ensure_bootstrap_admin, AdminState};
 use maskd_core::{
     DispatchBarrierPair, KeySelectionMode, MaskdConfig, PolicyConfig, RuntimeMode, ScanUnit,
     StoreConfig, StoreKind,
@@ -52,9 +52,6 @@ enum Commands {
         enable_opf: bool,
         #[arg(long)]
         no_opf: bool,
-        /// Seed realistic demo requests, API keys, sessions, and audit logs for UI visualization
-        #[arg(long)]
-        seed_demo: bool,
     },
     /// Start production server gateway
     Serve {
@@ -131,8 +128,6 @@ enum AdminCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Populate realistic demo requests, API keys, sessions, and audit logs
-    SeedDemo,
 }
 
 #[tokio::main]
@@ -151,7 +146,6 @@ async fn main() -> Result<()> {
             upstream,
             enable_opf,
             no_opf,
-            seed_demo,
         } => {
             let has_explicit_cfg = config.is_some();
             let mut cfg = if let Some(p) = config {
@@ -190,14 +184,14 @@ async fn main() -> Result<()> {
                 cfg.listen,
                 cfg.listen
             );
-            run_server(cfg, seed_demo).await
+            run_server(cfg).await
         }
         Commands::Serve { config } => {
             let raw = std::fs::read_to_string(&config)
                 .with_context(|| format!("reading {}", config.display()))?;
             let mut cfg = MaskdConfig::from_yaml_str(&raw)?;
             cfg.mode = RuntimeMode::Serve;
-            run_server(cfg, false).await
+            run_server(cfg).await
         }
         Commands::Model { sub } => match sub {
             ModelCmd::Pull { out_dir, quant } => pull_model(&out_dir, &quant).await,
@@ -391,7 +385,7 @@ async fn build_runtime(
     Ok((state, opf_detector))
 }
 
-async fn run_server(cfg: MaskdConfig, seed_demo: bool) -> Result<()> {
+async fn run_server(cfg: MaskdConfig) -> Result<()> {
     let proxy_listen = cfg.listen.clone();
     let admin_listen = cfg.admin.listen.clone();
     let admin_enabled = cfg.admin.enabled;
@@ -401,16 +395,6 @@ async fn run_server(cfg: MaskdConfig, seed_demo: bool) -> Result<()> {
     let (proxy_state, _opf) = build_runtime(cfg, true).await?;
     let admin_state = AdminState::new(proxy_state.clone());
     ensure_bootstrap_admin(&admin_state, None).await?;
-    if seed_demo {
-        let seeded = seed_demo_dataset(&admin_state, "demo-bootstrap").await?;
-        tracing::info!(
-            requests = seeded.requests_seeded,
-            keys = seeded.keys_seeded,
-            sessions = seeded.sessions_seeded,
-            audits = seeded.audits_seeded,
-            "Seeded demo visualization dataset"
-        );
-    }
 
     // Background TTL & stats retention maintenance task
     let maint_store = proxy_state.store.clone();
@@ -727,21 +711,6 @@ async fn run_admin_subcommand(cfg: MaskdConfig, sub: AdminCmd) -> Result<()> {
         AdminCmd::Backup { out } => {
             maskd_store::SqliteStore::backup_core_to_file(&cfg.store.sqlite_core_path, &out)?;
             println!("Consistent SQLite backup written to {}", out.display());
-        }
-        AdminCmd::SeedDemo => {
-            let mut cfg = cfg;
-            cfg.inference.enabled = false;
-            let (proxy_state, _opf) = build_runtime(cfg, true).await?;
-            let admin_state = AdminState::new(proxy_state);
-            ensure_bootstrap_admin(&admin_state, None).await?;
-            let seeded = seed_demo_dataset(&admin_state, "cli-seed").await?;
-            println!(
-                "Seeded demo dataset: requests={}, keys={}, sessions={}, audits={}",
-                seeded.requests_seeded,
-                seeded.keys_seeded,
-                seeded.sessions_seeded,
-                seeded.audits_seeded
-            );
         }
     }
     Ok(())

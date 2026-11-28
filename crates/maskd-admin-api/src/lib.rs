@@ -11,14 +11,14 @@ use axum::{
 };
 use maskd_admin_types::*;
 use maskd_core::{
-    CoverageReport, CoverageStatus, MaskdConfig, PolicyConfig, RequestOutcome, Result, RuntimeMode,
-    ScanUnit, StoreKind,
+    CoverageStatus, MaskdConfig, PolicyConfig, RequestOutcome, Result, RuntimeMode, ScanUnit,
+    StoreKind,
 };
 use maskd_crypto::{hash_admin_password, verify_admin_password};
 use maskd_detect_dict::DictionaryEntry;
 use maskd_proxy::ProxyState;
 use maskd_store::{
-    AdminSessionRecord, AdminUserRecord, AuditEventRecord, KeySelectorRecord, RequestStatRecord,
+    AdminSessionRecord, AdminUserRecord, AuditEventRecord, KeySelectorRecord,
 };
 use maskd_vault::{apply_edits_to_str, sha256_bytes, AuthorizedRestoreMap, RestoreChannelMode};
 use prometheus_client::encoding::text::encode;
@@ -53,7 +53,6 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/admin/v1/logout", post(logout))
         .route("/admin/v1/me", get(me))
         .route("/admin/v1/auth/password", post(change_password))
-        .route("/admin/v1/demo/seed", post(seed_demo_data_handler))
         .route("/admin/v1/overview", get(overview))
         .route(
             "/admin/v1/key-selectors",
@@ -324,164 +323,6 @@ async fn change_password(
         })
         .await;
     StatusCode::NO_CONTENT.into_response()
-}
-
-async fn seed_demo_data_handler(
-    State(st): State<AdminState>,
-    headers: HeaderMap,
-    method: Method,
-) -> Response {
-    let sess = match require_auth(&st, &headers, &method, "admin").await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    match seed_demo_dataset(&st, &sess.username).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-/// Populate realistic multi-protocol telemetry, API key selectors, encrypted sessions,
-/// and audit events so the Admin Console visualizations can be previewed immediately.
-pub async fn seed_demo_dataset(st: &AdminState, actor: &str) -> Result<DemoSeedResp> {
-    let now = chrono::Utc::now();
-
-    // 1. Seed API key selectors (idempotent via stable demo keys -> HMAC fingerprints)
-    let demo_keys = [
-        ("sk-demo-prod-claude-001", "team-platform", "Claude Code · 研发主干", "default", Some(2_000_000)),
-        ("sk-demo-prod-codex-002", "team-backend", "Codex CLI · 后端组", "default", Some(1_500_000)),
-        ("sk-demo-prod-gemini-003", "team-ai-lab", "Gemini Native · 算法组", "default", Some(3_000_000)),
-        ("sk-demo-staging-004", "team-qa", "QA 沙盒验证 (停用)", "default", Some(200_000)),
-    ];
-    let mut keys_seeded = 0usize;
-    for (idx, (raw_key, subject, label, policy, quota)) in demo_keys.iter().enumerate() {
-        let (kid, hmac) = st.proxy.vault.active_selector_fingerprint(raw_key)?;
-        let rec = KeySelectorRecord {
-            id: Uuid::new_v4(),
-            key_id: kid,
-            key_hmac: hmac,
-            subject_id: (*subject).into(),
-            label: (*label).into(),
-            enabled: idx < 3,
-            policy_name: (*policy).into(),
-            daily_token_quota: *quota,
-            created_at: now - chrono::Duration::hours((4 - idx) as i64 * 6),
-        };
-        st.proxy.store.upsert_key_selector(rec).await?;
-        keys_seeded += 1;
-    }
-
-    // 2. Seed encrypted sessions (active + 1 revoked)
-    let demo_sessions = [
-        ("team-platform", "local-upstream", "claude-workspace-alpha", false),
-        ("team-backend", "local-upstream", "codex-pr-review-842", false),
-        ("team-ai-lab", "local-upstream", "gemini-rag-pipeline", false),
-        ("team-platform", "local-upstream", "opencode-refactor-09", false),
-        ("team-qa", "local-upstream", "legacy-audit-session", true),
-    ];
-    let mut sessions_seeded = 0usize;
-    for (subject, upstream, ext_tok, revoke) in demo_sessions {
-        let opened = st
-            .proxy
-            .vault
-            .open_session(subject, upstream, ext_tok, 86_400, 604_800)
-            .await?;
-        if revoke {
-            let _ = st.proxy.store.revoke_session(opened.session_id).await;
-        }
-        sessions_seeded += 1;
-    }
-
-    // 3. Seed 32 multi-protocol request diagnostics spanning the last 40 minutes
-    type DemoProfile = (&'static str, RequestOutcome, CoverageStatus, u64, u64, u64, u64, u64);
-    let proto_profiles: &[DemoProfile] = &[
-        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Checked, 4, 18_420, 1_120, 42_300, 3_420),
-        ("openai_responses", RequestOutcome::Completed, CoverageStatus::Checked, 6, 24_100, 1_640, 51_800, 4_180),
-        ("openai_chat", RequestOutcome::Completed, CoverageStatus::Checked, 2, 6_840, 480, 18_900, 1_650),
-        ("gemini_native", RequestOutcome::Completed, CoverageStatus::Checked, 5, 19_200, 1_310, 47_200, 3_890),
-        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Partial, 3, 14_900, 960, 38_400, 3_110),
-        ("openai_chat", RequestOutcome::Completed, CoverageStatus::Bypass, 0, 2_100, 0, 4_200, 180),
-        ("openai_responses_ws", RequestOutcome::Completed, CoverageStatus::Checked, 7, 31_600, 2_210, 63_500, 5_120),
-        ("utility", RequestOutcome::Completed, CoverageStatus::Checked, 3, 4_300, 320, 8_400, 1_240),
-        ("openai_chat", RequestOutcome::RejectedBeforeDispatch, CoverageStatus::Unknown, 1, 3_200, 210, 6_100, 2_450),
-        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Checked, 8, 41_200, 2_890, 74_900, 6_340),
-    ];
-    let mut requests_seeded = 0usize;
-    for i in 0..32usize {
-        let p = proto_profiles[i % proto_profiles.len()];
-        let jitter_lat = ((i as u64 * 1_733) % 14_500) + 1_200;
-        let jitter_det = ((i as u64 * 419) % 2_100) + 250;
-        let total_us = p.6 + jitter_lat;
-        let detect_us = (p.7 + jitter_det).min(total_us.saturating_sub(500));
-        let store_us = 480 + ((i as u64 * 173) % 920);
-        let redactions = p.3 + if p.3 > 0 { (i % 3) as u64 } else { 0 };
-        let scanned_bytes = p.4 + (i as u64 * 512);
-        let opf_tokens = p.5 + if p.5 > 0 { (i as u64 * 47) % 380 } else { 0 };
-        let forward_tokens = (opf_tokens * 65) / 100;
-
-        let stat = RequestStatRecord {
-            request_id: Uuid::new_v4(),
-            protocol: p.0.into(),
-            outcome: p.1,
-            coverage: CoverageReport {
-                status: Some(p.2),
-                scanned_text_bytes: scanned_bytes,
-                opaque_bytes: if p.2 == CoverageStatus::Partial { 2_048 } else { 0 },
-                media_bytes: 0,
-                external_reference_count: 0,
-                redaction_count: redactions,
-                coverage_reasons: Vec::new(),
-            },
-            opf_tokens,
-            forward_tokens,
-            total_latency_us: total_us,
-            detect_latency_us: detect_us,
-            store_latency_us: store_us,
-            created_at: now - chrono::Duration::seconds(((32 - i) as i64) * 75),
-        };
-        st.proxy.store.record_request_stat(stat).await?;
-        st.proxy.metrics.redactions_total.inc_by(redactions);
-        st.proxy.metrics.opf_tokens_total.inc_by(opf_tokens);
-        st.proxy.metrics.opf_forward_tokens_total.inc_by(forward_tokens);
-        if opf_tokens > forward_tokens {
-            st.proxy.metrics.opf_cache_hits_total.inc();
-        }
-        requests_seeded += 1;
-    }
-
-    // 4. Seed audit events
-    let demo_audits = [
-        ("key_selector_create", "team-platform", "ok", "{\"label\":\"Claude Code · 研发主干\"}"),
-        ("key_selector_create", "team-backend", "ok", "{\"label\":\"Codex CLI · 后端组\"}"),
-        ("config_publish", "rev-1", "ok", "{\"routes\":\"new-api-shared-root\"}"),
-        ("dictionary_update", "default", "ok", "{\"terms\":12}"),
-        ("session_revoke", "legacy-audit-session", "ok", "{\"reason\":\"expired-qa\"}"),
-        ("demo_seed", "preview", "ok", "{\"requests\":32}"),
-    ];
-    let mut audits_seeded = 0usize;
-    for (idx, (action, target, outcome, meta)) in demo_audits.iter().enumerate() {
-        st.proxy
-            .store
-            .record_audit(AuditEventRecord {
-                event_id: Uuid::new_v4(),
-                actor: actor.into(),
-                action: (*action).into(),
-                target_id: (*target).into(),
-                revision: Some(1),
-                outcome: (*outcome).into(),
-                metadata_json: (*meta).into(),
-                created_at: now - chrono::Duration::minutes(((demo_audits.len() - idx) as i64) * 7),
-            })
-            .await?;
-        audits_seeded += 1;
-    }
-
-    Ok(DemoSeedResp {
-        requests_seeded,
-        keys_seeded,
-        sessions_seeded,
-        audits_seeded,
-    })
 }
 
 async fn overview(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {

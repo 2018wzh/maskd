@@ -213,14 +213,6 @@ pub struct ChangePasswordReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DemoSeedResp {
-    pub requests_seeded: usize,
-    pub keys_seeded: usize,
-    pub sessions_seeded: usize,
-    pub audits_seeded: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaintenancePurgeResp {
     pub purged_rows: u64,
 }
