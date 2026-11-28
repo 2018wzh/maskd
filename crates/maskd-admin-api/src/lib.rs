@@ -3,7 +3,7 @@
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
+    extract::{ConnectInfo, Extension, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,8 +12,8 @@ use axum::{
 };
 use maskd_admin_types::*;
 use maskd_core::{
-    CoverageStatus, MaskdConfig, PolicyConfig, RequestOutcome, Result, RuntimeMode, ScanUnit,
-    StoreKind,
+    redact_yaml_secrets, CoverageStatus, MaskdConfig, MaskdError, PolicyConfig, RequestOutcome,
+    Result, RuntimeMode, ScanUnit, StoreKind,
 };
 use maskd_crypto::{hash_admin_password, verify_admin_password};
 use maskd_detect_dict::DictionaryEntry;
@@ -26,10 +26,11 @@ use prometheus_client::encoding::text::encode;
 use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -37,14 +38,104 @@ use uuid::Uuid;
 #[folder = "dist/"]
 struct AdminAssets;
 
+const MAX_LOGIN_GUARD_KEYS: usize = 4096;
+
+/// Bounded per-IP rate limiter, per-account exponential backoff, and concurrency semaphore
+/// protecting Argon2id admin password verification against CPU exhaustion and brute-force attacks.
+struct AdminLoginGuard {
+    verify_sem: Arc<Semaphore>,
+    ip_window: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    account_failures: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl AdminLoginGuard {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            verify_sem: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            ip_window: Mutex::new(HashMap::new()),
+            account_failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_and_record_ip(&self, ip: IpAddr, max_per_min: u32) -> std::result::Result<(), u64> {
+        let limit = max_per_min.max(1) as usize;
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut map = self.ip_window.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_LOGIN_GUARD_KEYS && !map.contains_key(&ip) {
+            map.retain(|_, q| q.back().is_some_and(|&t| now.duration_since(t) < window));
+            if map.len() >= MAX_LOGIN_GUARD_KEYS {
+                return Err(15);
+            }
+        }
+        let q = map.entry(ip).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= limit {
+            let retry = q
+                .front()
+                .map(|&t| window.saturating_sub(now.duration_since(t)).as_secs().max(1))
+                .unwrap_or(10);
+            return Err(retry);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    fn check_account_backoff(&self, username: &str) -> std::result::Result<(), u64> {
+        let now = Instant::now();
+        let map = self.account_failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(fails, last)) = map.get(username)
+            && fails >= 3
+        {
+            let delay_secs = 1u64 << (fails - 3).min(6);
+            let delay = Duration::from_secs(delay_secs.min(60));
+            let elapsed = now.duration_since(last);
+            if elapsed < delay {
+                return Err((delay - elapsed).as_secs().max(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_account_failure(&self, username: &str) {
+        let now = Instant::now();
+        let mut map = self.account_failures.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_LOGIN_GUARD_KEYS && !map.contains_key(username) {
+            map.retain(|_, &mut (_, t)| now.duration_since(t) < Duration::from_secs(300));
+            if map.len() >= MAX_LOGIN_GUARD_KEYS {
+                return;
+            }
+        }
+        let entry = map.entry(username.to_string()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+
+    fn clear_account_failures(&self, username: &str) {
+        let mut map = self.account_failures.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(username);
+    }
+}
+
 #[derive(Clone)]
 pub struct AdminState {
     pub proxy: ProxyState,
+    login_guard: Arc<AdminLoginGuard>,
 }
 
 impl AdminState {
     pub fn new(proxy: ProxyState) -> Self {
-        Self { proxy }
+        let max_concurrent = proxy.config.load().admin.login_max_concurrent.max(1);
+        Self {
+            proxy,
+            login_guard: Arc::new(AdminLoginGuard::new(max_concurrent)),
+        }
     }
 }
 
@@ -141,25 +232,93 @@ fn is_local_desktop_direct(st: &AdminState, headers: &HeaderMap) -> bool {
     true
 }
 
+fn validate_serve_bootstrap_password(pw: &str) -> Result<()> {
+    let trimmed = pw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            lower.as_str(),
+            "maskd-admin" | "admin" | "password" | "changeme" | "maskd-change-me" | "12345678"
+        )
+    {
+        return Err(MaskdError::Internal(
+            "serve mode refuses missing or default admin bootstrap password".into(),
+        ));
+    }
+    if trimmed.len() < 16 {
+        return Err(MaskdError::Internal(
+            "serve mode requires admin bootstrap password of at least 16 characters".into(),
+        ));
+    }
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_symbol = trimmed.bytes().any(|b| !b.is_ascii_alphanumeric());
+    let classes = (has_lower as u8) + (has_upper as u8) + (has_digit as u8) + (has_symbol as u8);
+    let mut unique = trimmed.as_bytes().to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if classes < 3 && !(trimmed.len() >= 24 && unique.len() >= 10) {
+        return Err(MaskdError::Internal(
+            "serve mode requires high-entropy admin bootstrap password (>=16 chars with >=3 character classes, or >=24 chars random token)".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn ensure_bootstrap_admin(state: &AdminState, default_password: Option<&str>) -> Result<()> {
     if state.proxy.store.get_admin_user("admin").await?.is_some() {
         return Ok(());
     }
-    let pw = default_password
-        .map(str::to_string)
-        .or_else(|| {
-            state
-                .proxy
-                .config
-                .load()
-                .admin
-                .bootstrap_secret_env
-                .as_ref()
-                .and_then(|e| std::env::var(e).ok())
-        })
-        .unwrap_or_else(|| "maskd-admin".to_string());
+    let cfg = state.proxy.config.load();
+    let env_pw = cfg
+        .admin
+        .bootstrap_secret_env
+        .as_ref()
+        .and_then(|e| std::env::var(e).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let hash = hash_admin_password(&pw)?;
+    let provided = default_password
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(env_pw);
+
+    let pw = match cfg.mode {
+        RuntimeMode::Serve => {
+            let p = provided.ok_or_else(|| {
+                MaskdError::Internal(
+                    "MASKD_ADMIN_BOOTSTRAP (or configured admin.bootstrap_secret_env) is required in serve mode"
+                        .into(),
+                )
+            })?;
+            validate_serve_bootstrap_password(&p)?;
+            p
+        }
+        RuntimeMode::Local => match provided {
+            Some(p) => {
+                if p.eq_ignore_ascii_case("maskd-admin") {
+                    return Err(MaskdError::Internal(
+                        "weak default 'maskd-admin' password is not permitted".into(),
+                    ));
+                }
+                p
+            }
+            None => {
+                let mut raw = [0u8; 24];
+                rand::rngs::OsRng.fill_bytes(&mut raw);
+                let generated = hex::encode(raw);
+                tracing::info!(
+                    "Generated random local admin bootstrap password (desktop loopback uses native direct auth)"
+                );
+                generated
+            }
+        },
+    };
+
+    let hash = tokio::task::spawn_blocking(move || hash_admin_password(&pw))
+        .await
+        .map_err(|e| MaskdError::Internal(format!("argon2 join error: {e}")))??;
     state
         .proxy
         .store
@@ -197,7 +356,7 @@ async fn require_auth(
         .or(bearer_tok)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "missing admin session").into_response())?;
     let hash = sha256_bytes(token.as_bytes());
-    let sess = st
+    let mut sess = st
         .proxy
         .store
         .get_admin_session(&hash)
@@ -208,6 +367,19 @@ async fn require_auth(
     if sess.revoked || chrono::Utc::now() > sess.expires_at {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
+    // Live user check: disabled users or changed roles immediately invalidate active sessions.
+    let user = st
+        .proxy
+        .store
+        .get_admin_user(&sess.username)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
+        .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
+    if !user.enabled || user.role != sess.role {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    sess.role = user.role;
+
     if matches!(*method, Method::POST | Method::PATCH | Method::DELETE) {
         if used_cookie
             && let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
@@ -257,18 +429,75 @@ fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    v.strip_prefix("Bearer ").map(|s| s.trim().to_string())
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = v.split_once(|c: char| c.is_ascii_whitespace())?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let tok = rest.trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
-async fn login(State(st): State<AdminState>, Json(req): Json<LoginReq>) -> Response {
+fn rate_limited_response(retry_after_secs: u64, msg: &'static str) -> Response {
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, msg).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp
+}
+
+async fn login(
+    State(st): State<AdminState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    st.proxy.metrics.admin_login_attempts_total.inc();
+    let ip = peer
+        .map(|Extension(ConnectInfo(addr))| addr.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let max_per_min = st.proxy.config.load().admin.login_rate_limit_per_min;
+
+    if let Err(retry) = st.login_guard.check_and_record_ip(ip, max_per_min) {
+        st.proxy.metrics.admin_login_rate_limited_total.inc();
+        return rate_limited_response(retry, "too many login attempts");
+    }
+    if let Err(retry) = st.login_guard.check_account_backoff(&req.username) {
+        st.proxy.metrics.admin_login_rate_limited_total.inc();
+        return rate_limited_response(retry, "account temporarily throttled");
+    }
+
+    let _verify_permit = match st.login_guard.verify_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            st.proxy.metrics.admin_login_rate_limited_total.inc();
+            return rate_limited_response(1, "login verifier busy");
+        }
+    };
+
     let user = match st.proxy.store.get_admin_user(&req.username).await {
         Ok(Some(u)) if u.enabled => u,
-        _ => return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
+        Ok(_) => {
+            st.login_guard.record_account_failure(&req.username);
+            st.proxy.metrics.admin_login_failures_total.inc();
+            return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if !verify_admin_password(&req.password, &user.password_hash) {
+
+    let pw = req.password.clone();
+    let stored_hash = user.password_hash.clone();
+    let verified = match tokio::task::spawn_blocking(move || verify_admin_password(&pw, &stored_hash)).await {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if !verified {
+        st.login_guard.record_account_failure(&req.username);
+        st.proxy.metrics.admin_login_failures_total.inc();
         return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
     }
+    st.login_guard.clear_account_failures(&req.username);
 
     let mut raw_tok = [0u8; 32];
     let mut csrf_raw = [0u8; 16];
@@ -316,7 +545,20 @@ async fn login(State(st): State<AdminState>, Json(req): Json<LoginReq>) -> Respo
 }
 
 async fn logout(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {
-    let _ = require_auth(&st, &headers, &method, "viewer").await;
+    let sess = match require_auth(&st, &headers, &method, "viewer").await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if sess.username != "desktop-local"
+        && st
+            .proxy
+            .store
+            .revoke_admin_session(&sess.token_hash)
+            .await
+            .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let secure_attr = if st.proxy.config.load().admin.cookie_secure {
         "; Secure"
@@ -363,20 +605,37 @@ async fn change_password(
         )
             .into_response();
     }
-    if req.new_password.trim().len() < 8 {
-        return (StatusCode::BAD_REQUEST, "new password must be at least 8 characters")
+    if st.proxy.config.load().mode == RuntimeMode::Serve {
+        if let Err(e) = validate_serve_bootstrap_password(&req.new_password) {
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+    } else if req.new_password.trim().len() < 12 {
+        return (StatusCode::BAD_REQUEST, "new password must be at least 12 characters")
             .into_response();
     }
+    let _verify_permit = match st.login_guard.verify_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return rate_limited_response(1, "password verifier busy"),
+    };
     let user = match st.proxy.store.get_admin_user(&sess.username).await {
         Ok(Some(u)) if u.enabled => u,
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
-    if !verify_admin_password(&req.current_password, &user.password_hash) {
+    let cur_pw = req.current_password.clone();
+    let stored_hash = user.password_hash.clone();
+    let ok = match tokio::task::spawn_blocking(move || verify_admin_password(&cur_pw, &stored_hash)).await {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if !ok {
         return (StatusCode::UNAUTHORIZED, "current password incorrect").into_response();
     }
-    let Ok(new_hash) = hash_admin_password(&req.new_password) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let new_pw = req.new_password.clone();
+    let new_hash = match tokio::task::spawn_blocking(move || hash_admin_password(&new_pw)).await {
+        Ok(Ok(h)) => h,
+        _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    // upsert_admin_user atomically updates the password hash AND revokes all active sessions for this user.
     if st
         .proxy
         .store
@@ -405,7 +664,19 @@ async fn change_password(
             created_at: chrono::Utc::now(),
         })
         .await;
-    StatusCode::NO_CONTENT.into_response()
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let secure_attr = if st.proxy.config.load().admin.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cleared = format!(
+        "maskd_admin_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+    );
+    if let Ok(hv) = HeaderValue::from_str(&cleared) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 async fn overview(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {
@@ -677,11 +948,13 @@ async fn publish_config(
         Ok(config) => config,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let sha = hex::encode(sha256_bytes(req.yaml_body.as_bytes()));
+    // Always strip embedded URL userinfo/passwords before persisting config revisions.
+    let redacted_yaml = redact_yaml_secrets(&req.yaml_body);
+    let sha = hex::encode(sha256_bytes(redacted_yaml.as_bytes()));
     let rev = match st
         .proxy
         .store
-        .publish_config_revision(req.expected_revision, &req.yaml_body, &sha, &sess.username)
+        .publish_config_revision(req.expected_revision, &redacted_yaml, &sha, &sess.username)
         .await
     {
         Ok(r) => r,
@@ -691,7 +964,7 @@ async fn publish_config(
     st.proxy.config_revision.store(rev.revision, Ordering::Release);
     Json(ConfigRevisionDto {
         revision: rev.revision,
-        yaml_body: rev.yaml_body,
+        yaml_body: redact_yaml_secrets(&rev.yaml_body),
         sha256_hex: rev.sha256_hex,
         published_by: rev.published_by,
         created_at: rev.created_at.to_rfc3339(),
@@ -700,7 +973,7 @@ async fn publish_config(
 }
 
 async fn list_revisions(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {
-    if let Err(r) = require_auth(&st, &headers, &method, "viewer").await {
+    if let Err(r) = require_auth(&st, &headers, &method, "admin").await {
         return r;
     }
     let list = st.proxy.store.list_config_revisions(25).await.unwrap_or_default();
@@ -708,7 +981,7 @@ async fn list_revisions(State(st): State<AdminState>, headers: HeaderMap, method
         list.into_iter()
             .map(|r| ConfigRevisionDto {
                 revision: r.revision,
-                yaml_body: r.yaml_body,
+                yaml_body: redact_yaml_secrets(&r.yaml_body),
                 sha256_hex: r.sha256_hex,
                 published_by: r.published_by,
                 created_at: r.created_at.to_rfc3339(),
@@ -1072,14 +1345,20 @@ async fn maintenance_rotate_kek(
         }
         s
     };
-    if st
+    let rewrapped = match st
         .proxy
         .vault
         .rotate_kek(req.new_key_id.clone(), raw_secret)
-        .is_err()
+        .await
     {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
+        Ok(n) => n,
+        Err(MaskdError::BadRequest { message, .. }) => {
+            return (StatusCode::BAD_REQUEST, message).into_response();
+        }
+        Err(e) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+        }
+    };
     let _ = st
         .proxy
         .store
@@ -1090,7 +1369,7 @@ async fn maintenance_rotate_kek(
             target_id: req.new_key_id.clone(),
             revision: None,
             outcome: "ok".into(),
-            metadata_json: "{}".into(),
+            metadata_json: format!("{{\"rewrapped_sessions\":{rewrapped}}}"),
             created_at: chrono::Utc::now(),
         })
         .await;

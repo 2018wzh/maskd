@@ -1,13 +1,15 @@
 schema_version: 1
 mode: serve
 listen: "0.0.0.0:8443"
-# Uncomment for production native TLS termination:
-# tls_cert_file: /etc/maskd/tls.crt
-# tls_key_file: /etc/maskd/tls.key
+tls_cert_file: /etc/maskd/certs/tls.crt
+tls_key_file: /etc/maskd/certs/tls.key
 admin:
   enabled: true
   listen: "127.0.0.1:9090"
+  cookie_secure: true
   bootstrap_secret_env: MASKD_ADMIN_BOOTSTRAP
+  login_max_concurrent: 4
+  login_rate_limit_per_min: 10
 upstream:
   id: existing-new-api
   base_url: "http://127.0.0.1:3000"
@@ -29,6 +31,7 @@ privacy:
   session_header: X-Maskd-Session
   missing_session: key_sticky
   tool_args_restore_mode: streaming_escape
+  executable_restore: deny_all
   placeholder:
     prefix: "__MASKD_"
     suffix: "__"
@@ -37,10 +40,13 @@ privacy:
 session:
   idle_ttl_secs: 86400
   absolute_ttl_secs: 604800
+  keyring_file: /var/lib/maskd/master.keyring.json
   master_key_env: MASKD_MASTER_KEY
 store:
   kind: postgres
-  postgres_url: "postgres://postgres:maskd@127.0.0.1:5432/maskd"
+  postgres_url_env: MASKD_POSTGRES_URL
+  postgres_tls_mode: verify_full
+  postgres_ca_cert_file: /etc/maskd/certs/pg-ca.crt
   postgres_max_pool_size: 32
 inference:
   enabled: true

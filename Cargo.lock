@@ -1781,7 +1781,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "maskd-admin-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-admin-types"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "maskd-core",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-crypto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1897,6 +1897,7 @@ dependencies = [
  "maskd-core",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror",
@@ -1906,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-cn"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "maskd-core",
@@ -1917,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "maskd-core",
@@ -1928,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "maskd-core",
  "memchr",
@@ -1939,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-dict"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "daachorse",
@@ -1949,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-opf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -1974,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-detect-secrets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "maskd-core",
@@ -1985,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "maskd-core",
@@ -2003,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "maskd-proxy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2043,8 +2044,9 @@ dependencies = [
 
 [[package]]
 name = "maskd-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "dashmap",
@@ -2054,18 +2056,22 @@ dependencies = [
  "moka",
  "rand 0.8.8",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tracing",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "maskd-vault"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "arrayvec",

@@ -88,15 +88,16 @@ CREATE TABLE IF NOT EXISTS upstream_objects (
     ciphertext BLOB NOT NULL,
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    PRIMARY KEY(object_id, subject_id, upstream_id)
+    PRIMARY KEY(object_kind, object_id, subject_id, upstream_id)
 );
 
 CREATE TABLE IF NOT EXISTS object_entries (
+    object_kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
     subject_id TEXT NOT NULL,
     upstream_id TEXT NOT NULL,
     entry_id TEXT NOT NULL,
-    PRIMARY KEY(object_id, subject_id, upstream_id, entry_id)
+    PRIMARY KEY(object_kind, object_id, subject_id, upstream_id, entry_id)
 );
 
 CREATE TABLE IF NOT EXISTS request_leases (
@@ -266,15 +267,16 @@ CREATE TABLE IF NOT EXISTS upstream_objects (
     ciphertext BYTEA NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY(object_id, subject_id, upstream_id)
+    PRIMARY KEY(object_kind, object_id, subject_id, upstream_id)
 );
 
 CREATE TABLE IF NOT EXISTS object_entries (
+    object_kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
     subject_id TEXT NOT NULL,
     upstream_id TEXT NOT NULL,
     entry_id UUID NOT NULL,
-    PRIMARY KEY(object_id, subject_id, upstream_id, entry_id)
+    PRIMARY KEY(object_kind, object_id, subject_id, upstream_id, entry_id)
 );
 
 CREATE TABLE IF NOT EXISTS request_leases (

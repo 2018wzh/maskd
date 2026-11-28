@@ -3,13 +3,15 @@
 //! and `:countTokens`, including `functionCall.args`, `functionResponse.response`,
 //! dual-representation `thoughtSignature` signed parts, and `continuationToken` tracking.
 
-use crate::anthropic::SignedThinkingReplay;
+use crate::anthropic::{encode_canonical_json, SignedThinkingReplay};
 use crate::splicer::{scan_json_document, JsonScanLimits};
 use crate::sse::{format_sse_item, IncrementalSseParser, SseItem};
 use crate::{DirectSpanTarget, ExtractedRequest, RewritePlan, SignedThinkingTarget};
 use bytes::Bytes;
 use maskd_core::{CoverageReport, CoverageStatus, MaskdError, Result, ScanUnit};
-use maskd_vault::{sha256_bytes, AuthorizedRestoreMap, RestoreChannelMode, StreamRestorer};
+use maskd_vault::{
+    sha256_bytes, AuthorizedRestoreMap, RestoreCapability, RestoreChannelMode, StreamRestorer,
+};
 use std::collections::HashMap;
 
 pub struct GeminiAdapter;
@@ -27,34 +29,40 @@ impl GeminiAdapter {
         let mut coverage = CoverageReport::default();
         let mut has_media = false;
         let mut has_ext_ref = false;
-        let mut has_foreign_sig = false;
         let mut continuation_token = None;
 
-        let raw_str = std::str::from_utf8(raw).unwrap_or("");
-        if raw_str.contains("\"thoughtSignature\"")
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
-                && let Some(contents) = val.get("contents").and_then(|c| c.as_array()) {
-                    for content in contents {
-                        if let Some(parts) = content.get("parts").and_then(|p| p.as_array()) {
-                            for part in parts {
-                                if let Some(sig) = part.get("thoughtSignature").and_then(|s| s.as_str()) {
-                                    let fp = canonical_gemini_signed_part_fingerprint(part);
-                                    if let Some((bs, be)) = find_signed_part_byte_range(raw_str, sig) {
-                                        signed_part_replays.push(SignedThinkingTarget {
-                                            block_start: bs,
-                                            block_end: be,
-                                            signature: sig.to_string(),
-                                            client_fingerprint: fp,
-                                        });
-                                    } else {
-                                        has_foreign_sig = true;
-                                        coverage.opaque_bytes += part.to_string().len() as u64;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        // Locate every `thoughtSignature` part via the structural string scan so
+        // unicode-escaped keys/values and duplicate signatures are handled accurately,
+        // and fail closed if a signed part cannot be safely bound to an exact byte range.
+        let sig_locs: Vec<_> = doc
+            .strings
+            .iter()
+            .filter(|loc| loc.pointer.ends_with("/thoughtSignature"))
+            .collect();
+        if !sig_locs.is_empty() {
+            for loc in sig_locs {
+                let (bs, be) = find_enclosing_object_range(raw, loc.quote_start).ok_or_else(|| {
+                    MaskdError::RewriteConflict(format!(
+                        "unable to locate signed thoughtSignature part byte range at {}",
+                        loc.pointer
+                    ))
+                })?;
+                let part_val: serde_json::Value =
+                    serde_json::from_slice(&raw[bs..be]).map_err(|e| {
+                        MaskdError::RewriteConflict(format!(
+                            "invalid signed thoughtSignature part JSON at {}: {e}",
+                            loc.pointer
+                        ))
+                    })?;
+                let fp = canonical_gemini_signed_part_fingerprint(&part_val);
+                signed_part_replays.push(SignedThinkingTarget {
+                    block_start: bs,
+                    block_end: be,
+                    signature: loc.decoded.to_string(),
+                    client_fingerprint: fp,
+                });
+            }
+        }
 
         for loc in doc.strings {
             let p = loc.pointer.as_str();
@@ -123,7 +131,7 @@ impl GeminiAdapter {
             });
         }
 
-        coverage.status = Some(if has_media || has_ext_ref || has_foreign_sig {
+        coverage.status = Some(if has_media || has_ext_ref {
             if has_media {
                 coverage.coverage_reasons.push("media_passthrough".into());
             }
@@ -131,11 +139,6 @@ impl GeminiAdapter {
                 coverage
                     .coverage_reasons
                     .push("external_file_reference".into());
-            }
-            if has_foreign_sig {
-                coverage
-                    .coverage_reasons
-                    .push("foreign_thought_signature_passthrough".into());
             }
             CoverageStatus::Partial
         } else {
@@ -172,7 +175,7 @@ impl GeminiAdapter {
             .map(str::to_string);
 
         if !map.is_empty() {
-            restore_gemini_value_parts(&mut val, map, None, &mut replays)?;
+            restore_gemini_value_parts(&mut val, map, None, usize::MAX, &mut replays)?;
         } else {
             collect_unsigned_map_replays(&val, &mut replays);
         }
@@ -212,6 +215,7 @@ fn restore_gemini_value_parts(
     val: &mut serde_json::Value,
     map: &AuthorizedRestoreMap,
     mut stream_restorers: Option<&mut HashMap<(usize, usize), StreamRestorer>>,
+    max_channels: usize,
     replays: &mut Vec<SignedThinkingReplay>,
 ) -> Result<()> {
     if let Some(cands) = val.get_mut("candidates").and_then(|c| c.as_array_mut()) {
@@ -237,6 +241,11 @@ fn restore_gemini_value_parts(
                         let restored = if sig.is_some() || stream_restorers.is_none() {
                             map.restore_whole_str(t, RestoreChannelMode::PlainText)?
                         } else if let Some(ref mut map_sr) = stream_restorers {
+                            if !map_sr.contains_key(&(ci, pi)) && map_sr.len() >= max_channels {
+                                return Err(MaskdError::PayloadTooLarge(format!(
+                                    "gemini stream channel count exceeds limit {max_channels}"
+                                )));
+                            }
                             let sr = map_sr.entry((ci, pi)).or_insert_with(|| {
                                 StreamRestorer::new(map.clone(), RestoreChannelMode::PlainText)
                             });
@@ -252,7 +261,7 @@ fn restore_gemini_value_parts(
                         .get_mut("functionCall")
                         .and_then(|fc| fc.get_mut("args"))
                     {
-                        map.restore_json_value(args)?;
+                        map.restore_json_value_with_cap(args, RestoreCapability::ExecutableTool)?;
                     }
 
                     if let (Some(sig), Some(up_json)) = (sig, upstream_masked_json) {
@@ -273,64 +282,30 @@ fn restore_gemini_value_parts(
 }
 
 /// Canonical typed fingerprint for a Gemini `thoughtSignature` part:
-/// tolerates key reordering while locking exact strings, `thought` bool, signature, and `functionCall`.
+/// tolerates key reordering while locking ALL fields recursively.
 pub fn canonical_gemini_signed_part_fingerprint(part: &serde_json::Value) -> [u8; 32] {
-    let sig = part
-        .get("thoughtSignature")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let text = part.get("text").and_then(|v| v.as_str());
-    let thought = part.get("thought").and_then(|v| v.as_bool());
-    let fc_canon = part.get("functionCall").map(|fc| fc.to_string());
-    let mut buf = Vec::with_capacity(sig.len() + 64);
-    buf.extend_from_slice(b"gemini_signed_part\0");
-    buf.extend_from_slice(sig.as_bytes());
-    buf.push(0);
-    if let Some(th) = thought {
-        buf.push(if th { 1 } else { 2 });
-    } else {
-        buf.push(0);
-    }
-    if let Some(t) = text {
-        buf.push(1);
-        buf.extend_from_slice(t.as_bytes());
-    } else {
-        buf.push(0);
-    }
-    buf.push(0);
-    if let Some(fc) = fc_canon {
-        buf.push(1);
-        buf.extend_from_slice(fc.as_bytes());
-    } else {
-        buf.push(0);
-    }
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"gemini_signed_part_v2\0");
+    encode_canonical_json(part, &mut buf);
     sha256_bytes(&buf)
 }
 
-fn find_signed_part_byte_range(raw: &str, sig: &str) -> Option<(usize, usize)> {
-    let sig_json = serde_json::to_string(sig).ok()?;
-    let pos = raw.find(&sig_json)?;
-    let bytes = raw.as_bytes();
-    let mut depth = 0i32;
-    let mut start = None;
-    let mut i = pos;
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == b'}' {
-            depth += 1;
-        } else if bytes[i] == b'{' {
-            if depth == 0 {
-                start = Some(i);
-                break;
-            }
-            depth -= 1;
-        }
+/// Find the innermost JSON object `{...}` enclosing byte offset `pos`,
+/// respecting JSON string literals and escapes.
+fn find_enclosing_object_range(raw: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos >= raw.len() {
+        return None;
     }
-    let bs = start?;
-    let mut d = 0i32;
+    let mut stack: Vec<usize> = Vec::new();
     let mut in_str = false;
     let mut esc = false;
-    for (j, &b) in bytes[bs..].iter().enumerate() {
+    let mut target_start: Option<usize> = None;
+
+    for (i, &b) in raw.iter().enumerate() {
+        if i == pos {
+            target_start = stack.last().copied();
+            target_start?;
+        }
         if in_str {
             if esc {
                 esc = false;
@@ -343,11 +318,12 @@ fn find_signed_part_byte_range(raw: &str, sig: &str) -> Option<(usize, usize)> {
         }
         match b {
             b'"' => in_str = true,
-            b'{' => d += 1,
+            b'{' => stack.push(i),
             b'}' => {
-                d -= 1;
-                if d == 0 {
-                    return Some((bs, bs + j + 1));
+                if let Some(open) = stack.pop()
+                    && Some(open) == target_start
+                {
+                    return Some((open, i + 1));
                 }
             }
             _ => {}
@@ -360,29 +336,49 @@ fn find_signed_part_byte_range(raw: &str, sig: &str) -> Option<(usize, usize)> {
 pub struct GeminiSseRestorer {
     parser: IncrementalSseParser,
     map: AuthorizedRestoreMap,
+    max_channels: usize,
     text_restorers: HashMap<(usize, usize), StreamRestorer>,
     pub observed_continuation_token: Option<String>,
+    pending_continuation_token: Option<String>,
     pub completed_replays: Vec<SignedThinkingReplay>,
 }
 
 impl GeminiSseRestorer {
     pub fn new(map: AuthorizedRestoreMap) -> Self {
+        Self::with_limits(map, 1024 * 1024, 256)
+    }
+
+    pub fn with_limits(
+        map: AuthorizedRestoreMap,
+        max_event_bytes: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
-            parser: IncrementalSseParser::new(),
+            parser: IncrementalSseParser::with_max_bytes(max_event_bytes),
             map,
+            max_channels: max_channels.max(1),
             text_restorers: HashMap::new(),
             observed_continuation_token: None,
+            pending_continuation_token: None,
             completed_replays: Vec::new(),
         }
     }
 
+    pub fn buffered_bytes(&self) -> usize {
+        self.parser.buffered_bytes() + self.text_restorers.len().saturating_mul(256)
+    }
+
+    pub fn take_uncommitted_continuation_token(&mut self) -> Option<String> {
+        self.pending_continuation_token.take()
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
-        let items = self.parser.push(chunk);
+        let items = self.parser.push(chunk)?;
         self.process_items(items)
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        let items = self.parser.finish();
+        let items = self.parser.finish()?;
         let mut out = self.process_items(items)?;
         for ((ci, _pi), r) in &mut self.text_restorers {
             let tail = r.finish()?;
@@ -436,14 +432,18 @@ impl GeminiSseRestorer {
                         }));
                         continue;
                     };
-                    if let Some(ct) = val.get("continuationToken").and_then(|v| v.as_str()) {
+                    if let Some(ct) = val.get("continuationToken").and_then(|v| v.as_str())
+                        && self.observed_continuation_token.as_deref() != Some(ct)
+                    {
                         self.observed_continuation_token = Some(ct.to_string());
+                        self.pending_continuation_token = Some(ct.to_string());
                     }
                     if !self.map.is_empty() {
                         restore_gemini_value_parts(
                             &mut val,
                             &self.map,
                             Some(&mut self.text_restorers),
+                            self.max_channels,
                             &mut self.completed_replays,
                         )?;
                     } else {
@@ -465,6 +465,9 @@ impl GeminiSseRestorer {
 /// Streaming JSON array restorer for Gemini `:streamGenerateContent` (without `alt=sse`).
 pub struct GeminiJsonArrayRestorer {
     buf: Vec<u8>,
+    max_buffer_bytes: usize,
+    max_depth: usize,
+    max_channels: usize,
     scan_pos: usize,
     in_array: bool,
     emitted_open: bool,
@@ -477,13 +480,26 @@ pub struct GeminiJsonArrayRestorer {
     map: AuthorizedRestoreMap,
     text_restorers: HashMap<(usize, usize), StreamRestorer>,
     pub observed_continuation_token: Option<String>,
+    pending_continuation_token: Option<String>,
     pub completed_replays: Vec<SignedThinkingReplay>,
 }
 
 impl GeminiJsonArrayRestorer {
     pub fn new(map: AuthorizedRestoreMap) -> Self {
+        Self::with_limits(map, 1024 * 1024, 64, 256)
+    }
+
+    pub fn with_limits(
+        map: AuthorizedRestoreMap,
+        max_buffer_bytes: usize,
+        max_depth: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
             buf: Vec::new(),
+            max_buffer_bytes: max_buffer_bytes.max(1024),
+            max_depth: max_depth.max(8),
+            max_channels: max_channels.max(1),
             scan_pos: 0,
             in_array: false,
             emitted_open: false,
@@ -496,11 +512,26 @@ impl GeminiJsonArrayRestorer {
             map,
             text_restorers: HashMap::new(),
             observed_continuation_token: None,
+            pending_continuation_token: None,
             completed_replays: Vec::new(),
         }
     }
 
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len() + self.text_restorers.len().saturating_mul(256)
+    }
+
+    pub fn take_uncommitted_continuation_token(&mut self) -> Option<String> {
+        self.pending_continuation_token.take()
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
+        if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "gemini json array stream buffer exceeds limit {} bytes",
+                self.max_buffer_bytes
+            )));
+        }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         let mut consumed_until = 0usize;
@@ -519,21 +550,30 @@ impl GeminiJsonArrayRestorer {
                 } else {
                     match b {
                         b'"' => self.in_str = true,
-                        b'{' => self.obj_depth += 1,
+                        b'{' => {
+                            self.obj_depth += 1;
+                            if self.obj_depth > self.max_depth {
+                                return Err(MaskdError::PayloadTooLarge(format!(
+                                    "gemini json array stream depth exceeds limit {}",
+                                    self.max_depth
+                                )));
+                            }
+                        }
                         b'}' => {
                             self.obj_depth -= 1;
                             if self.obj_depth == 0
-                                && let Some(start) = self.obj_start.take() {
-                                    let end = self.scan_pos + 1;
-                                    let val: serde_json::Value =
-                                        serde_json::from_slice(&self.buf[start..end]).map_err(|e| {
-                                            MaskdError::UpstreamError(format!(
-                                                "invalid gemini json stream element: {e}"
-                                            ))
-                                        })?;
-                                    self.emit_value(val, &mut out)?;
-                                    consumed_until = end;
-                                }
+                                && let Some(start) = self.obj_start.take()
+                            {
+                                let end = self.scan_pos + 1;
+                                let val: serde_json::Value =
+                                    serde_json::from_slice(&self.buf[start..end]).map_err(|e| {
+                                        MaskdError::UpstreamError(format!(
+                                            "invalid gemini json stream element: {e}"
+                                        ))
+                                    })?;
+                                self.emit_value(val, &mut out)?;
+                                consumed_until = end;
+                            }
                         }
                         _ => {}
                     }
@@ -568,7 +608,9 @@ impl GeminiJsonArrayRestorer {
                     }
                     consumed_until = self.scan_pos + 1;
                 }
-                _ => {}
+                _ => {
+                    consumed_until = self.scan_pos + 1;
+                }
             }
             self.scan_pos += 1;
         }
@@ -595,14 +637,18 @@ impl GeminiJsonArrayRestorer {
     }
 
     fn emit_value(&mut self, mut val: serde_json::Value, out: &mut Vec<u8>) -> Result<()> {
-        if let Some(ct) = val.get("continuationToken").and_then(|v| v.as_str()) {
+        if let Some(ct) = val.get("continuationToken").and_then(|v| v.as_str())
+            && self.observed_continuation_token.as_deref() != Some(ct)
+        {
             self.observed_continuation_token = Some(ct.to_string());
+            self.pending_continuation_token = Some(ct.to_string());
         }
         if !self.map.is_empty() {
             restore_gemini_value_parts(
                 &mut val,
                 &self.map,
                 Some(&mut self.text_restorers),
+                self.max_channels,
                 &mut self.completed_replays,
             )?;
         } else {

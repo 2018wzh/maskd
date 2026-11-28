@@ -209,6 +209,7 @@ async fn spawn_proxy_with(cfg: MaskdConfig, opf: Option<Arc<dyn AsyncDetectorBac
         postgres_url: None,
         postgres_max_pool_size: 4,
         sqlite_group_commit_ms: 0,
+        ..Default::default()
     };
     let store = MaskdStore::open(&cfg.store).await.unwrap();
     let kr = MasterKeyring::from_passphrase_or_hex(Uuid::new_v4(), "prod-readiness-master-key");
@@ -469,7 +470,7 @@ async fn entity_actions_daily_quota_timeout_and_crash_recovery() {
     let (proxy, st) = spawn_proxy_with(cfg, Some(Arc::new(SlowBackend))).await;
     let client = reqwest::Client::new();
 
-    // Register key 1 with "strict" policy & daily quota = 20 (Turn 1 billed=8, Turn 2 billed=19 -> total 27 >= 20)
+    // Register key 1 with "strict" policy & daily quota = 26 (Turn 1 billed=9, Turn 2 billed=17 -> total 26 == 26)
     let (k1, h1) = st.vault.active_selector_fingerprint("sk-strict-quota").unwrap();
     st.store
         .upsert_key_selector(KeySelectorRecord {
@@ -480,7 +481,7 @@ async fn entity_actions_daily_quota_timeout_and_crash_recovery() {
             label: "strict".into(),
             enabled: true,
             policy_name: "strict".into(),
-            daily_token_quota: Some(20),
+            daily_token_quota: Some(26),
             created_at: chrono::Utc::now(),
         })
         .await
@@ -588,6 +589,7 @@ async fn entity_actions_daily_quota_timeout_and_crash_recovery() {
             coverage_status: "checked".into(),
             new_entries: vec![],
             authorized_existing_entry_ids: vec![],
+            renew_idle_ttl_secs: 3600,
         })
         .await
         .unwrap();

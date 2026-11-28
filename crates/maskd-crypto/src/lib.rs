@@ -16,6 +16,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::path::Path;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -61,16 +62,253 @@ impl MasterKeyring {
     }
 
     pub fn from_passphrase_or_hex(dataset_uuid: Uuid, raw: &str) -> Self {
-        let mut out = [0u8; 32];
-        if raw.len() == 64
-            && let Ok(bytes) = hex::decode(raw)
-                && bytes.len() == 32 {
-                    out.copy_from_slice(&bytes);
-                    return Self::from_single_secret(dataset_uuid, "kek-v1", out);
-                }
-        let hash = blake3::derive_key("maskd/v1/master-key-from-passphrase", raw.as_bytes());
-        out.copy_from_slice(&hash);
+        let out = decode_secret_material(raw);
         Self::from_single_secret(dataset_uuid, "kek-v1", out)
+    }
+
+    /// Construct a keyring from an explicit list of versioned KEK entries.
+    pub fn from_entries(
+        dataset_uuid: Uuid,
+        active_key_id: impl Into<String>,
+        entries: Vec<KekEntry>,
+    ) -> Result<Self> {
+        let active_key_id = active_key_id.into();
+        if entries.is_empty() {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_invalid_keyring",
+                message: "keyring must contain at least one KEK".into(),
+                field_location: None,
+            });
+        }
+        let mut keys = HashMap::with_capacity(entries.len());
+        let mut selector_keys = HashMap::with_capacity(entries.len());
+        for ent in entries {
+            let sk = hkdf_derive(&*ent.key, dataset_uuid.as_bytes(), b"maskd/v1/key-selector-hmac");
+            keys.insert(ent.key_id.clone(), ent.key);
+            selector_keys.insert(ent.key_id, sk);
+        }
+        let active_secret = keys.get(&active_key_id).ok_or_else(|| MaskdError::BadRequest {
+            code: "maskd_invalid_keyring",
+            message: format!("active_key_id '{active_key_id}' not present in keyring"),
+            field_location: None,
+        })?;
+        // Derive cache_key deterministically from the first/base key or active key
+        let cache_key = hkdf_derive(&**active_secret, dataset_uuid.as_bytes(), b"maskd/v1/cache-key");
+        Ok(Self {
+            dataset_uuid,
+            active_key_id: active_key_id.clone(),
+            keys,
+            key_selector_hmac_keys: selector_keys,
+            active_selector_key_id: active_key_id,
+            cache_key,
+        })
+    }
+
+    /// Parse multi-key environment specification: `kek-v1=<hex_or_pass>,kek-v2=<hex_or_pass>`.
+    /// The last entry is activated as the current active KEK while earlier entries remain available for unwrap.
+    pub fn from_env_spec(dataset_uuid: Uuid, spec: &str) -> Result<Self> {
+        let mut entries = Vec::new();
+        for part in spec.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((kid, raw_secret)) = trimmed.split_once('=') else {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_keyring",
+                    message: "MASKD_MASTER_KEYS entries must have 'key_id=secret' format".into(),
+                    field_location: None,
+                });
+            };
+            let kid = kid.trim();
+            let raw_secret = raw_secret.trim();
+            if kid.is_empty() || raw_secret.is_empty() {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_keyring",
+                    message: "empty key_id or secret in MASKD_MASTER_KEYS".into(),
+                    field_location: None,
+                });
+            }
+            entries.push(KekEntry {
+                key_id: kid.to_string(),
+                key: Zeroizing::new(decode_secret_material(raw_secret)),
+            });
+        }
+        let active = entries
+            .last()
+            .map(|e| e.key_id.clone())
+            .ok_or_else(|| MaskdError::BadRequest {
+                code: "maskd_invalid_keyring",
+                message: "empty MASKD_MASTER_KEYS specification".into(),
+                field_location: None,
+            })?;
+        Self::from_entries(dataset_uuid, active, entries)
+    }
+
+    /// Load a durable keyring from disk. Supports both structured versioned JSON keyrings and
+    /// legacy single-secret files (`master.key`).
+    pub fn load_from_file(dataset_uuid: Uuid, path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|e| MaskdError::ServiceUnavailable {
+            code: "maskd_keyring_unavailable",
+            message: format!("failed reading keyring file {}: {e}", path.display()),
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MaskdError::ServiceUnavailable {
+                code: "maskd_keyring_unavailable",
+                message: format!("keyring file {} is empty", path.display()),
+            });
+        }
+        if trimmed.starts_with('{') {
+            let bundle: PersistedKeyringBundle =
+                serde_json::from_str(trimmed).map_err(|e| MaskdError::ServiceUnavailable {
+                    code: "maskd_keyring_unavailable",
+                    message: format!("invalid JSON keyring {}: {e}", path.display()),
+                })?;
+            let mut entries = Vec::with_capacity(bundle.keys.len());
+            for k in bundle.keys {
+                let bytes = hex::decode(&k.key_hex).map_err(|e| MaskdError::ServiceUnavailable {
+                    code: "maskd_keyring_unavailable",
+                    message: format!("invalid hex key '{}' in keyring: {e}", k.key_id),
+                })?;
+                if bytes.len() != 32 {
+                    return Err(MaskdError::ServiceUnavailable {
+                        code: "maskd_keyring_unavailable",
+                        message: format!("KEK '{}' must be 32 bytes", k.key_id),
+                    });
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                entries.push(KekEntry {
+                    key_id: k.key_id,
+                    key: Zeroizing::new(arr),
+                });
+            }
+            let mut kr = Self::from_entries(dataset_uuid, bundle.active_key_id, entries)?;
+            if let Some(sel_id) = bundle.active_selector_key_id
+                && kr.key_selector_hmac_keys.contains_key(&sel_id)
+            {
+                kr.active_selector_key_id = sel_id;
+            }
+            return Ok(kr);
+        }
+        Ok(Self::from_passphrase_or_hex(dataset_uuid, trimmed))
+    }
+
+    /// Atomically persist the full versioned keyring to disk (temp file + sync + rename, 0600 on Unix).
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| MaskdError::ServiceUnavailable {
+                code: "maskd_keyring_unavailable",
+                message: format!("failed creating keyring dir {}: {e}", parent.display()),
+            })?;
+        }
+        let mut keys: Vec<PersistedKekEntry> = self
+            .keys
+            .iter()
+            .map(|(kid, secret)| PersistedKekEntry {
+                key_id: kid.clone(),
+                key_hex: hex::encode(**secret),
+            })
+            .collect();
+        keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        let bundle = PersistedKeyringBundle {
+            version: 1,
+            active_key_id: self.active_key_id.clone(),
+            active_selector_key_id: Some(self.active_selector_key_id.clone()),
+            keys,
+        };
+        let serialized = serde_json::to_vec_pretty(&bundle)
+            .map_err(|e| MaskdError::Internal(format!("serialize keyring failed: {e}")))?;
+        let tmp_path = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| MaskdError::ServiceUnavailable {
+                    code: "maskd_keyring_unavailable",
+                    message: format!("failed creating temp keyring {}: {e}", tmp_path.display()),
+                })?;
+            f.write_all(&serialized)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    MaskdError::ServiceUnavailable {
+                        code: "maskd_keyring_unavailable",
+                        message: format!("failed writing temp keyring: {e}"),
+                    }
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| MaskdError::ServiceUnavailable {
+                    code: "maskd_keyring_unavailable",
+                    message: format!("failed creating temp keyring {}: {e}", tmp_path.display()),
+                })?;
+            f.write_all(&serialized)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    MaskdError::ServiceUnavailable {
+                        code: "maskd_keyring_unavailable",
+                        message: format!("failed writing temp keyring: {e}"),
+                    }
+                })?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            MaskdError::ServiceUnavailable {
+                code: "maskd_keyring_unavailable",
+                message: format!("failed atomically replacing keyring {}: {e}", path.display()),
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn key_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.keys.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn has_key(&self, key_id: &str) -> bool {
+        self.keys.contains_key(key_id)
+    }
+
+    /// Retire a non-active KEK after verifying no sessions depend on it.
+    pub fn retire_kek(&mut self, key_id: &str) -> Result<bool> {
+        if key_id == self.active_key_id || key_id == self.active_selector_key_id {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_kek_in_use",
+                message: format!("cannot retire active KEK '{key_id}'"),
+                field_location: None,
+            });
+        }
+        let removed = self.keys.remove(key_id).is_some();
+        Ok(removed)
+    }
+
+    /// Rewrap an existing session DEK from its current KEK onto `self.active_key_id`.
+    pub fn rewrap_session_dek(
+        &self,
+        subject_id: &str,
+        session_id: Uuid,
+        wrapped: &WrappedDek,
+    ) -> Result<WrappedDek> {
+        let mat = self.unwrap_session_dek(subject_id, session_id, wrapped)?;
+        self.wrap_session_dek(subject_id, session_id, mat.raw_dek())
     }
 
     /// Add a new active KEK while keeping older KEKs available for unwrapping & selector migration.
@@ -156,6 +394,35 @@ impl MasterKeyring {
         dek.copy_from_slice(&pt);
         Ok(SessionKeyMaterial::from_dek(self.dataset_uuid, session_id, dek))
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedKeyringBundle {
+    version: u32,
+    active_key_id: String,
+    #[serde(default)]
+    active_selector_key_id: Option<String>,
+    keys: Vec<PersistedKekEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedKekEntry {
+    key_id: String,
+    key_hex: String,
+}
+
+pub fn decode_secret_material(raw: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if raw.len() == 64
+        && let Ok(bytes) = hex::decode(raw)
+        && bytes.len() == 32
+    {
+        out.copy_from_slice(&bytes);
+        return out;
+    }
+    let hash = blake3::derive_key("maskd/v1/master-key-from-passphrase", raw.as_bytes());
+    out.copy_from_slice(&hash);
+    out
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

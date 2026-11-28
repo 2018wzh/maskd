@@ -55,6 +55,31 @@ pub enum EntityAction {
     Allow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableRestorePolicy {
+    /// Default secure mode: never restore observed aliases into upstream-authored executable
+    /// tool/shell fields without explicit policy approval.
+    #[default]
+    DenyAll,
+    /// Only restore non-secret categories explicitly listed in `executable_restore_categories`.
+    AllowApprovedCategories,
+    /// Explicit opt-in: allow restoring authorized aliases into executable tool arguments.
+    AllowAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresTlsMode {
+    /// Verify CA certificate chain and server hostname (default for serve mode).
+    #[default]
+    VerifyFull,
+    /// Verify CA certificate chain without hostname check.
+    VerifyCa,
+    /// Disable TLS (only permitted for loopback PostgreSQL addresses).
+    Disable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpfDeviceKind {
@@ -77,6 +102,9 @@ pub struct MaskdConfig {
     pub tls_cert_file: Option<PathBuf>,
     #[serde(default)]
     pub tls_key_file: Option<PathBuf>,
+    /// Explicit operator assertion that a trusted HTTPS edge terminates TLS in front of `maskd`.
+    #[serde(default)]
+    pub allow_insecure_http_behind_trusted_edge: bool,
     #[serde(default)]
     pub admin: AdminConfig,
     #[serde(default)]
@@ -114,6 +142,7 @@ impl Default for MaskdConfig {
             data_dir: None,
             tls_cert_file: None,
             tls_key_file: None,
+            allow_insecure_http_behind_trusted_edge: false,
             admin: AdminConfig::default(),
             upstream: UpstreamConfig::default(),
             routes: vec![
@@ -168,7 +197,13 @@ impl MaskdConfig {
                 field_location: Some("schema_version".into()),
             });
         }
-        if self.limits.max_scan_tokens == 0 || self.limits.max_body_bytes == 0 {
+        if self.limits.max_scan_tokens == 0
+            || self.limits.max_body_bytes == 0
+            || self.limits.max_decoded_text_bytes == 0
+            || self.limits.max_detected_spans == 0
+            || self.limits.max_sse_event_bytes == 0
+            || self.limits.max_stream_channels == 0
+        {
             return Err(MaskdError::BadRequest {
                 code: "maskd_invalid_config",
                 message: "limits must be strictly positive".into(),
@@ -195,6 +230,47 @@ impl MaskdConfig {
                 message: "tls_cert_file and tls_key_file must both be set together".into(),
                 field_location: Some("tls_cert_file".into()),
             });
+        }
+        if self.mode == RuntimeMode::Serve {
+            let has_native_tls = self.tls_cert_file.is_some() && self.tls_key_file.is_some();
+            if !is_loopback_listen(&self.listen)
+                && !has_native_tls
+                && !self.allow_insecure_http_behind_trusted_edge
+            {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_insecure_serve_transport",
+                    message: format!(
+                        "serve mode refuses non-loopback proxy listen '{}' without native TLS (tls_cert_file + tls_key_file) or explicit allow_insecure_http_behind_trusted_edge: true",
+                        self.listen
+                    ),
+                    field_location: Some("listen".into()),
+                });
+            }
+            if self.admin.enabled
+                && !is_loopback_listen(&self.admin.listen)
+                && !self.allow_insecure_http_behind_trusted_edge
+                && !has_native_tls
+            {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_insecure_admin_listen",
+                    message: format!(
+                        "serve mode refuses non-loopback admin listen '{}' without TLS or trusted-edge isolation",
+                        self.admin.listen
+                    ),
+                    field_location: Some("admin.listen".into()),
+                });
+            }
+        }
+        for rule in &self.passthrough_paths {
+            if parse_passthrough_rule(rule).is_none() {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_config",
+                    message: format!(
+                        "invalid passthrough_paths entry '{rule}': only bodyless GET/HEAD paths starting with '/' without '..' are permitted"
+                    ),
+                    field_location: Some("passthrough_paths".into()),
+                });
+            }
         }
         for name in self.upstream.resolve.keys() {
             let valid = name.len() <= 253
@@ -275,6 +351,144 @@ impl MaskdConfig {
         cfg.validate()?;
         Ok(cfg)
     }
+
+    /// Return a sanitized copy of the configuration with any URL credentials redacted.
+    pub fn redact_secrets(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(url) = &mut copy.store.postgres_url {
+            *url = redact_url_userinfo(url);
+        }
+        copy.upstream.base_url = redact_url_userinfo(&copy.upstream.base_url);
+        for r in &mut copy.routes {
+            if let Some(u) = &mut r.upstream {
+                *u = redact_url_userinfo(u);
+            }
+        }
+        copy
+    }
+}
+
+/// Returns true if a `host:port` or `host` listen string targets a loopback interface.
+pub fn is_loopback_listen(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_str, _)) = rest.split_once(']') else {
+            return false;
+        };
+        return ip_str.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = trimmed.split(':').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Parse a passthrough rule (`"/v1/models"`, `"GET /v1/models"`, `"HEAD /v1/models/*"`) into
+/// `(allowed_methods_mask_get_head, path_pattern)`. Only GET and HEAD are ever permitted.
+pub fn parse_passthrough_rule(raw: &str) -> Option<(bool, bool, &str)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (allow_get, allow_head, path) = if let Some((method, rest)) = s.split_once(char::is_whitespace) {
+        let p = rest.trim();
+        match method.to_ascii_uppercase().as_str() {
+            "GET" => (true, false, p),
+            "HEAD" => (false, true, p),
+            _ => return None,
+        }
+    } else {
+        (true, true, s)
+    };
+    if !path.starts_with('/') || path.contains("..") || path.contains('?') || path.contains('#') {
+        return None;
+    }
+    if path.contains('*') && !path.ends_with("/*") {
+        return None;
+    }
+    Some((allow_get, allow_head, path))
+}
+
+/// Redact userinfo (`user:password@`) from any URI string while preserving scheme, host, port, and path.
+pub fn redact_url_userinfo(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let after_scheme = &raw[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return raw.to_string();
+    };
+    let host_part = &authority[at_pos + 1..];
+    let rest = &after_scheme[authority_end..];
+    format!("{}://***:***@{}{}", &raw[..scheme_end], host_part, rest)
+}
+
+/// Redact credential-bearing URIs inside YAML configuration text before persisting or returning to viewers.
+pub fn redact_yaml_secrets(raw_yaml: &str) -> String {
+    if let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Value>(raw_yaml) {
+        redact_yaml_value(&mut doc);
+        if let Ok(serialized) = serde_yaml::to_string(&doc) {
+            return serialized;
+        }
+    }
+    // Fallback line-by-line URI redaction if YAML is partially malformed
+    let mut out = String::with_capacity(raw_yaml.len());
+    for line in raw_yaml.lines() {
+        if line.contains("://") && line.contains('@') {
+            let mut cursor = 0;
+            while let Some(rel) = line[cursor..].find("://") {
+                let scheme_pos = cursor + rel;
+                let token_start = line[..scheme_pos]
+                    .rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ':'))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let token_end = line[scheme_pos..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                    .map(|i| scheme_pos + i)
+                    .unwrap_or(line.len());
+                out.push_str(&line[cursor..token_start]);
+                out.push_str(&redact_url_userinfo(&line[token_start..token_end]));
+                cursor = token_end;
+            }
+            out.push_str(&line[cursor..]);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn redact_yaml_value(val: &mut serde_yaml::Value) {
+    match val {
+        serde_yaml::Value::String(s) => {
+            if s.contains("://") && s.contains('@') {
+                *s = redact_url_userinfo(s);
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq {
+                redact_yaml_value(item);
+            }
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_yaml_value(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +501,10 @@ pub struct AdminConfig {
     pub bootstrap_secret_env: Option<String>,
     #[serde(default)]
     pub cookie_secure: bool,
+    #[serde(default = "default_admin_login_max_concurrent")]
+    pub login_max_concurrent: usize,
+    #[serde(default = "default_admin_login_rate_limit_per_min")]
+    pub login_rate_limit_per_min: u32,
 }
 
 impl Default for AdminConfig {
@@ -296,6 +514,8 @@ impl Default for AdminConfig {
             enabled: true,
             bootstrap_secret_env: Some("MASKD_ADMIN_BOOTSTRAP".into()),
             cookie_secure: false,
+            login_max_concurrent: default_admin_login_max_concurrent(),
+            login_rate_limit_per_min: default_admin_login_rate_limit_per_min(),
         }
     }
 }
@@ -360,6 +580,14 @@ pub struct PrivacyConfig {
     #[serde(default)]
     pub tool_args_restore_mode: ToolArgsRestoreMode,
     #[serde(default)]
+    pub executable_restore: ExecutableRestorePolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executable_restore_categories: Vec<EntityCategory>,
+    #[serde(default)]
+    pub allow_shell_restore: bool,
+    #[serde(default = "default_max_executable_uses_per_alias")]
+    pub max_executable_uses_per_alias: usize,
+    #[serde(default)]
     pub placeholder: PlaceholderConfig,
 }
 
@@ -371,6 +599,10 @@ impl Default for PrivacyConfig {
             missing_session: MissingSessionPolicy::LocalSticky,
             signed_header_secret_env: None,
             tool_args_restore_mode: ToolArgsRestoreMode::StreamingEscape,
+            executable_restore: ExecutableRestorePolicy::DenyAll,
+            executable_restore_categories: Vec::new(),
+            allow_shell_restore: false,
+            max_executable_uses_per_alias: default_max_executable_uses_per_alias(),
             placeholder: PlaceholderConfig::default(),
         }
     }
@@ -409,6 +641,10 @@ pub struct SessionConfig {
     pub master_key_env: Option<String>,
     #[serde(default)]
     pub master_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub keyring_file: Option<PathBuf>,
+    #[serde(default)]
+    pub master_keys_env: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -418,6 +654,8 @@ impl Default for SessionConfig {
             absolute_ttl_secs: default_abs_ttl_secs(),
             master_key_env: Some("MASKD_MASTER_KEY".into()),
             master_key_file: None,
+            keyring_file: None,
+            master_keys_env: Some("MASKD_MASTER_KEYS".into()),
         }
     }
 }
@@ -432,10 +670,34 @@ pub struct StoreConfig {
     pub sqlite_stats_path: PathBuf,
     #[serde(default)]
     pub postgres_url: Option<String>,
+    #[serde(default)]
+    pub postgres_url_env: Option<String>,
+    #[serde(default)]
+    pub postgres_tls_mode: PostgresTlsMode,
+    #[serde(default)]
+    pub postgres_ca_cert_file: Option<PathBuf>,
     #[serde(default = "default_pg_pool_size")]
     pub postgres_max_pool_size: usize,
     #[serde(default = "default_group_commit_ms")]
     pub sqlite_group_commit_ms: u64,
+}
+
+impl StoreConfig {
+    pub fn resolve_postgres_url(&self) -> Option<String> {
+        if let Some(env_name) = &self.postgres_url_env
+            && let Ok(val) = std::env::var(env_name)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.postgres_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
 }
 
 impl Default for StoreConfig {
@@ -445,6 +707,9 @@ impl Default for StoreConfig {
             sqlite_core_path: default_sqlite_core_path(),
             sqlite_stats_path: default_sqlite_stats_path(),
             postgres_url: None,
+            postgres_url_env: Some("MASKD_POSTGRES_URL".into()),
+            postgres_tls_mode: PostgresTlsMode::VerifyFull,
+            postgres_ca_cert_file: None,
             postgres_max_pool_size: default_pg_pool_size(),
             sqlite_group_commit_ms: default_group_commit_ms(),
         }
@@ -504,6 +769,8 @@ pub struct LimitsConfig {
     pub max_scan_tokens: usize,
     #[serde(default = "default_max_decoded_bytes")]
     pub max_decoded_text_bytes: usize,
+    #[serde(default = "default_max_detected_spans")]
+    pub max_detected_spans: usize,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: u64,
     #[serde(default = "default_json_depth")]
@@ -518,6 +785,10 @@ pub struct LimitsConfig {
     pub response_memory_budget_bytes: u64,
     #[serde(default = "default_max_restored_resp")]
     pub max_restored_response_bytes: usize,
+    #[serde(default = "default_max_sse_event_bytes")]
+    pub max_sse_event_bytes: usize,
+    #[serde(default = "default_max_stream_channels")]
+    pub max_stream_channels: usize,
 }
 
 impl Default for LimitsConfig {
@@ -525,6 +796,7 @@ impl Default for LimitsConfig {
         Self {
             max_scan_tokens: default_max_scan_tokens(),
             max_decoded_text_bytes: default_max_decoded_bytes(),
+            max_detected_spans: default_max_detected_spans(),
             max_body_bytes: default_max_body_bytes(),
             max_json_depth: default_json_depth(),
             max_json_nodes: default_json_nodes(),
@@ -532,6 +804,8 @@ impl Default for LimitsConfig {
             request_memory_budget_bytes: default_req_budget(),
             response_memory_budget_bytes: default_resp_budget(),
             max_restored_response_bytes: default_max_restored_resp(),
+            max_sse_event_bytes: default_max_sse_event_bytes(),
+            max_stream_channels: default_max_stream_channels(),
         }
     }
 }
@@ -660,6 +934,7 @@ fn default_context_per_side() -> usize { 1024 }
 fn default_queue_deadline_ms() -> u64 { 2000 }
 fn default_max_scan_tokens() -> usize { 2_097_152 }
 fn default_max_decoded_bytes() -> usize { 64 * 1024 * 1024 }
+fn default_max_detected_spans() -> usize { 100_000 }
 fn default_max_body_bytes() -> u64 { 256 * 1024 * 1024 }
 fn default_json_depth() -> usize { 64 }
 fn default_json_nodes() -> usize { 200_000 }
@@ -667,6 +942,8 @@ fn default_active_streams() -> usize { 100 }
 fn default_req_budget() -> u64 { 2 * 1024 * 1024 * 1024 }
 fn default_resp_budget() -> u64 { 256 * 1024 * 1024 }
 fn default_max_restored_resp() -> usize { 128 * 1024 * 1024 }
+fn default_max_sse_event_bytes() -> usize { 16 * 1024 * 1024 }
+fn default_max_stream_channels() -> usize { 256 }
 fn default_unit_cache_bytes() -> u64 { 256 * 1024 * 1024 }
 fn default_window_cache_bytes() -> u64 { 256 * 1024 * 1024 }
 fn default_vault_cache_bytes() -> u64 { 128 * 1024 * 1024 }
@@ -674,3 +951,6 @@ fn default_detect_timeout_ms() -> u64 { 10_000 }
 fn default_allowlist() -> Vec<String> { vec!["example.com".into(), "localhost".into()] }
 fn default_retention_days() -> u32 { 14 }
 fn default_true() -> bool { true }
+fn default_max_executable_uses_per_alias() -> usize { 16 }
+fn default_admin_login_max_concurrent() -> usize { 4 }
+fn default_admin_login_rate_limit_per_min() -> u32 { 20 }

@@ -22,6 +22,7 @@ async fn admin_ui_assets_rbac_csrf_key_isolation_and_metrics() {
             postgres_url: None,
             postgres_max_pool_size: 4,
             sqlite_group_commit_ms: 0,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -232,6 +233,7 @@ async fn desktop_local_direct_access_and_security_boundaries() {
                 postgres_url: None,
                 postgres_max_pool_size: 4,
                 sqlite_group_commit_ms: 0,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -249,7 +251,7 @@ async fn desktop_local_direct_access_and_security_boundaries() {
         let pipeline = Arc::new(DetectionPipeline::new(dict, None));
         let proxy = ProxyState::new(cfg, store, vault, pipeline, barrier.verifier()).unwrap();
         let admin = AdminState::new(proxy);
-        ensure_bootstrap_admin(&admin, Some("test-admin-pw")).await.unwrap();
+        ensure_bootstrap_admin(&admin, Some("Test-Admin-Serve-Pw#2026!")).await.unwrap();
 
         let app = build_admin_router(admin);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -337,4 +339,264 @@ async fn desktop_local_direct_access_and_security_boundaries() {
         .await
         .unwrap();
     assert_eq!(serve_denied.status(), 401);
+}
+
+#[tokio::test]
+async fn admin_security_hardening_bootstrap_logout_revocation_redaction_rate_limit_and_kek_rotation() {
+    use maskd_admin_types::{ChangePasswordReq, ConfigRevisionDto, PolicyPublishReq, RotateKekReq};
+    use maskd_core::{MaskdConfig, RuntimeMode};
+    use maskd_crypto::hash_admin_password;
+    use maskd_store::AdminUserRecord;
+
+    // Finding 3: Serve config validation refuses non-loopback without TLS or trusted-edge assertion
+    let mut insecure_serve = MaskdConfig {
+        mode: RuntimeMode::Serve,
+        listen: "0.0.0.0:8443".into(),
+        ..Default::default()
+    };
+    assert!(insecure_serve.validate().is_err());
+    insecure_serve.allow_insecure_http_behind_trusted_edge = true;
+    assert!(insecure_serve.validate().is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let keyring_path = dir.path().join("master.keyring.json");
+    let mut cfg = MaskdConfig {
+        mode: RuntimeMode::Serve,
+        store: StoreConfig {
+            kind: StoreKind::Sqlite,
+            sqlite_core_path: dir.path().join("core.db"),
+            sqlite_stats_path: dir.path().join("stats.db"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.admin.login_rate_limit_per_min = 4;
+    cfg.admin.login_max_concurrent = 2;
+
+    let store = MaskdStore::open(&cfg.store).await.unwrap();
+    let ds = Uuid::from_u128(0xABCD_1234);
+    let kr = MasterKeyring::from_passphrase_or_hex(ds, "initial-master-secret-key-2026");
+    kr.save_to_file(&keyring_path).unwrap();
+    let barrier = DispatchBarrierPair::new_random([0x88u8; 32]);
+    let vault = Arc::new(
+        VaultService::new(
+            store.clone(),
+            kr,
+            barrier.issuer(),
+            8 * 1024 * 1024,
+            cfg.privacy.placeholder.clone(),
+        )
+        .with_keyring_file(Some(keyring_path.clone())),
+    );
+    let dict = Arc::new(DictionaryDetector::empty());
+    let pipeline = Arc::new(DetectionPipeline::new(dict, None));
+    let proxy = ProxyState::new(cfg.clone(), store.clone(), vault.clone(), pipeline, barrier.verifier()).unwrap();
+    let admin = AdminState::new(proxy);
+
+    // Finding 11: Serve bootstrap refuses missing, default, and weak passwords
+    assert!(ensure_bootstrap_admin(&admin, None).await.is_err());
+    assert!(ensure_bootstrap_admin(&admin, Some("maskd-admin")).await.is_err());
+    assert!(ensure_bootstrap_admin(&admin, Some("short123")).await.is_err());
+    let strong_pw = "Strong-Serve-Admin-Pw#2026!";
+    ensure_bootstrap_admin(&admin, Some(strong_pw)).await.unwrap();
+
+    // Also create a viewer user to test RBAC on /admin/v1/config/revisions
+    let viewer_pw = "Viewer-Strong-Pass#2026!";
+    store
+        .upsert_admin_user(AdminUserRecord {
+            username: "viewer1".into(),
+            role: "viewer".into(),
+            password_hash: hash_admin_password(viewer_pw).unwrap(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    // Pre-create an encrypted vault session before KEK rotation
+    let pre_sess = vault
+        .open_session("sub-rot", "up-rot", "rot-sess-1", 3600, 7200)
+        .await
+        .unwrap();
+    let sess_id = pre_sess.session_id;
+
+    let app = build_admin_router(admin);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // Login as viewer
+    let v_login: LoginResp = client
+        .post(format!("http://{addr}/admin/v1/login"))
+        .json(&LoginReq {
+            username: "viewer1".into(),
+            password: viewer_pw.into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v_tok = v_login.session_token.unwrap();
+
+    // Finding 20: Viewer MUST get 403 on GET /admin/v1/config/revisions
+    let v_rev = client
+        .get(format!("http://{addr}/admin/v1/config/revisions"))
+        .header("authorization", format!("Bearer {v_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_rev.status(), 403);
+
+    // Login as admin
+    let a_login: LoginResp = client
+        .post(format!("http://{addr}/admin/v1/login"))
+        .json(&LoginReq {
+            username: "admin".into(),
+            password: strong_pw.into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a_tok = a_login.session_token.unwrap();
+    let a_csrf = a_login.csrf_token;
+
+    // Finding 20: Published YAML containing plaintext postgres password is redacted in DB & response
+    let yaml_with_secret = r#"
+schema_version: 1
+mode: local
+listen: "127.0.0.1:8787"
+store:
+  kind: postgres
+  postgres_url: "postgres://maskd_app:SuperSecretDbPass99@127.0.0.1:5432/maskd"
+policies:
+  default: {}
+"#;
+    let pub_resp = client
+        .post(format!("http://{addr}/admin/v1/config/publish"))
+        .header("authorization", format!("Bearer {a_tok}"))
+        .header("x-csrf-token", &a_csrf)
+        .json(&PolicyPublishReq {
+            expected_revision: None,
+            yaml_body: yaml_with_secret.into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), 200);
+    let rev_dto: ConfigRevisionDto = pub_resp.json().await.unwrap();
+    assert!(!rev_dto.yaml_body.contains("SuperSecretDbPass99"));
+    assert!(rev_dto.yaml_body.contains("***:***@"));
+
+    // Finding 16: Durable KEK rotation persists keyring and rewraps active session DEKs in DB
+    let rot_resp = client
+        .post(format!("http://{addr}/admin/v1/maintenance/rotate-kek"))
+        .header("authorization", format!("Bearer {a_tok}"))
+        .header("x-csrf-token", &a_csrf)
+        .json(&RotateKekReq {
+            new_key_id: "kek-v2".into(),
+            new_secret_hex_or_passphrase: "Rotated-Secret-Material-2026-V2".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), 200);
+
+    // Simulate process restart loading ONLY the persisted keyring file -> rewrapped session opens cleanly!
+    let reloaded_kr = MasterKeyring::load_from_file(ds, &keyring_path).unwrap();
+    assert_eq!(reloaded_kr.active_key_id, "kek-v2");
+    let reloaded_vault = VaultService::new(
+        store.clone(),
+        reloaded_kr,
+        barrier.issuer(),
+        8 * 1024 * 1024,
+        cfg.privacy.placeholder.clone(),
+    );
+    let reopened = reloaded_vault
+        .open_session_by_id(sess_id, "sub-rot", "up-rot")
+        .await
+        .unwrap()
+        .expect("session must decrypt after restart with rotated KEK");
+    assert_eq!(reopened.session_id, sess_id);
+
+    // Finding 19: Logout revokes server-side session immediately
+    let lo = client
+        .post(format!("http://{addr}/admin/v1/logout"))
+        .header("authorization", format!("Bearer {v_tok}"))
+        .header("x-csrf-token", &v_login.csrf_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lo.status(), 204);
+    let after_lo = client
+        .get(format!("http://{addr}/admin/v1/me"))
+        .header("authorization", format!("Bearer {v_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_lo.status(), 401);
+
+    // Finding 19: Password change revokes all existing sessions for that user
+    let chg = client
+        .post(format!("http://{addr}/admin/v1/auth/password"))
+        .header("authorization", format!("Bearer {a_tok}"))
+        .header("x-csrf-token", &a_csrf)
+        .json(&ChangePasswordReq {
+            current_password: strong_pw.into(),
+            new_password: "New-Strong-Admin-Pw#2027!".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chg.status(), 204);
+    let after_chg = client
+        .get(format!("http://{addr}/admin/v1/me"))
+        .header("authorization", format!("Bearer {a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_chg.status(), 401);
+
+    // Finding 17: Rate limit on /admin/v1/login returns 429 + Retry-After and records metrics
+    // (Already made 2 logins from 127.0.0.1; 2 more hit limit=4, 5th returns 429)
+    let mut saw_429 = false;
+    for _ in 0..5 {
+        let r = client
+            .post(format!("http://{addr}/admin/v1/login"))
+            .json(&LoginReq {
+                username: "admin".into(),
+                password: "wrong-password-123".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            assert!(r.headers().contains_key("retry-after"));
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "expected 429 Too Many Requests from login rate limiter");
+    let prom = client
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("maskd_admin_login_rate_limited_total"));
+    assert!(prom.contains("maskd_admin_login_failures_total"));
 }

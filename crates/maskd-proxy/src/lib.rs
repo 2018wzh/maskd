@@ -49,8 +49,9 @@ use maskd_vault::{
 use metrics::{ProxyMetrics, RequestMetricLabels};
 use serde::{Deserialize, Serialize};
 use session_resolver::{
-    decide_auth, resolve_session, strip_bypass_headers, strip_internal_headers,
-    try_verify_signed_headers, validate_external_session_token, AuthDecision,
+    canonicalize_auth_for_upstream, decide_auth, extract_api_keys, resolve_session,
+    strip_bypass_headers, strip_internal_headers, try_verify_signed_headers,
+    validate_external_session_token, AuthDecision,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -220,10 +221,33 @@ async fn handle_proxy_request(
         Err(e) => return error_response(e, "auth", Some(request_id.to_string())),
     };
 
-    if matches!(decision, AuthDecision::Bypass { .. })
-        || is_passthrough_path(&method, &cfg.passthrough_paths, &uri_path, &downstream_path)
-    {
-        return execute_zero_copy_bypass(&st, &cfg, req, &upstream_base, &downstream_path, &query, request_id, start_instant).await;
+    let matched_passthrough =
+        is_passthrough_path(&method, &cfg.passthrough_paths, &uri_path, &downstream_path);
+    if matched_passthrough && has_non_empty_request_body(req.headers(), req.body()) {
+        return error_response(
+            MaskdError::BadRequest {
+                code: "maskd_passthrough_body_forbidden",
+                message: "passthrough metadata routes must not carry a request body".into(),
+                field_location: None,
+            },
+            "passthrough",
+            Some(request_id.to_string()),
+        );
+    }
+
+    if matches!(decision, AuthDecision::Bypass { .. }) || matched_passthrough {
+        return execute_zero_copy_bypass(
+            &st,
+            &cfg,
+            req,
+            &upstream_base,
+            &downstream_path,
+            &query,
+            matched_passthrough,
+            request_id,
+            start_instant,
+        )
+        .await;
     }
 
     let (subject_id, policy_name, daily_quota) = match decision {
@@ -239,10 +263,12 @@ async fn handle_proxy_request(
         AuthDecision::Bypass { .. } => unreachable!(),
     };
 
+    // Fast pre-body quota check (fails closed on store errors; atomic reservation follows extraction).
     if let Some(quota) = daily_quota
-        && let Err(e) = enforce_daily_quota(&st, &subject_id, quota).await {
-            return error_response(e, "quota", Some(request_id.to_string()));
-        }
+        && let Err(e) = check_daily_quota_fast(&st, &subject_id, quota).await
+    {
+        return error_response(e, "quota", Some(request_id.to_string()));
+    }
 
     // 3. Determine protocol (Responses WebSocket vs HTTP APIs)
     if is_ws_upgrade {
@@ -264,6 +290,7 @@ async fn handle_proxy_request(
                 query,
                 subject_id,
                 policy_name,
+                daily_quota,
                 request_id,
             )
             .await;
@@ -307,7 +334,7 @@ async fn handle_proxy_request(
     let max_body = cfg.limits.max_body_bytes;
     let queue_deadline = Instant::now() + Duration::from_millis(cfg.inference.queue_deadline_ms);
 
-    let (raw_body, _req_permit) =
+    let (raw_body, mut req_permit) =
         match read_bounded_body(&parts.headers, body, max_body, &st.req_budget, queue_deadline).await
         {
             Ok(b) => b,
@@ -336,6 +363,17 @@ async fn handle_proxy_request(
         Err(e) => return error_response(e, "extract", Some(request_id.to_string())),
     };
 
+    // 6.5 Atomic durable daily quota reservation BEFORE running detection or upstream dispatch
+    let quota_reservation = if let Some(quota) = daily_quota {
+        let est = (extracted.coverage.scanned_text_bytes / 4).max(1);
+        match reserve_daily_quota(&st, &subject_id, quota, est).await {
+            Ok(res) => Some(res),
+            Err(e) => return error_response(e, "quota", Some(request_id.to_string())),
+        }
+    } else {
+        None
+    };
+
     // 7. Resolve session & lineage
     let mut resolved_sess = match resolve_session(
         &cfg,
@@ -359,14 +397,18 @@ async fn handle_proxy_request(
         .cloned()
         .unwrap_or_default();
 
-    // 8. Run modular detection pipeline (6 crates) with per-window scaled timeout & post-read queue deadline (§9.2/§9.3)
+    // 8. Run modular detection pipeline (6 crates) with per-window scaled timeout, decoded/span caps & budget accounting
     let detect_t0 = Instant::now();
     let detect_queue_deadline = Instant::now() + Duration::from_millis(cfg.inference.queue_deadline_ms);
     let detect_timeout = effective_detect_timeout(policy.timeout_ms, extracted.coverage.scanned_text_bytes);
     let iso_domain = format!("{}:{}", resolved_sess.handle.subject_id, resolved_sess.handle.session_id);
-    let detect_fut = st
-        .pipeline
-        .detect_all(&iso_domain, &extracted.units, &policy, detect_queue_deadline);
+    let detect_fut = st.pipeline.detect_all_with_budget(
+        &iso_domain,
+        &extracted.units,
+        &policy,
+        detect_queue_deadline,
+        Some(&mut req_permit),
+    );
     let detect_out = match tokio::time::timeout(detect_timeout, detect_fut).await
     {
         Ok(Ok(o)) => o,
@@ -387,13 +429,15 @@ async fn handle_proxy_request(
     };
     let detect_us = detect_t0.elapsed().as_micros() as u64;
 
-    if daily_quota.is_some() {
-        let billed = if detect_out.opf_tokens > 0 {
+    if let Some((day, reserved)) = quota_reservation {
+        let actual = if detect_out.opf_tokens > 0 {
             detect_out.opf_tokens
         } else {
             (extracted.coverage.scanned_text_bytes / 4).max(1)
         };
-        charge_daily_quota(&st, &subject_id, billed).await;
+        if let Err(e) = reconcile_daily_quota(&st, &subject_id, day, reserved, actual).await {
+            return error_response(e, "quota", Some(request_id.to_string()));
+        }
     }
 
     // 8.5 Foreign Gemini continuationToken must fail-closed if sensitive content was detected
@@ -422,7 +466,9 @@ async fn handle_proxy_request(
         }
     }
 
-    // 9. Resolve Anthropic signed `thinking` & Gemini `thoughtSignature` replays if present
+    // 9. Resolve Anthropic signed `thinking` & Gemini `thoughtSignature` replays if present.
+    // Fail closed on any unrecognized or fingerprint-mismatched signed block so uninspected
+    // plaintext cannot be smuggled inside forged `thinking` / `thoughtSignature` fields.
     let mut resolved_thinking = Vec::new();
     if let RewritePlan::MixedTargets {
         signed_thinking_replays,
@@ -460,15 +506,18 @@ async fn handle_proxy_request(
                     }
                 }
                 Ok(None) => {
-                    final_coverage.status = Some(CoverageStatus::Partial);
-                    let reason = if protocol == ProtocolKind::GeminiNative {
-                        "foreign_thought_signature_passthrough"
+                    let kind = if protocol == ProtocolKind::GeminiNative {
+                        "Gemini thoughtSignature part"
                     } else {
-                        "foreign_signed_thinking_passthrough"
+                        "Anthropic signed thinking block"
                     };
-                    if !final_coverage.coverage_reasons.iter().any(|r| r == reason) {
-                        final_coverage.coverage_reasons.push(reason.into());
-                    }
+                    return error_response(
+                        MaskdError::RewriteConflict(format!(
+                            "unrecognized or modified {kind} failed vault replay verification"
+                        )),
+                        "thinking_replay",
+                        Some(request_id.to_string()),
+                    );
                 }
                 Err(e) => return error_response(e, "thinking_replay", Some(request_id.to_string())),
             }
@@ -504,6 +553,7 @@ async fn handle_proxy_request(
         Err(e) => return error_response(e, "rewrite", Some(request_id.to_string())),
     };
     let masked_body = flatten_chunks(&spliced_chunks);
+    drop(req_permit);
 
     // 12. Verify PreparedDispatchToken before upstream transmission
     if !st.dispatch_verifier.verify(&bundle.dispatch_token) {
@@ -514,8 +564,12 @@ async fn handle_proxy_request(
         );
     }
 
-    let upstream_url = join_upstream_url(&upstream_base, &downstream_path, &query);
     let mut up_headers = convert_headers(&parts.headers);
+    let canonical_query = match canonicalize_auth_for_upstream(&mut up_headers, &query) {
+        Ok(q) => q,
+        Err(e) => return error_response(e, "auth", Some(request_id.to_string())),
+    };
+    let upstream_url = join_upstream_url(&upstream_base, &downstream_path, &canonical_query);
     strip_internal_headers(&mut up_headers, extracted.is_stream);
     client_ip::set_headers(&mut up_headers, client_ip::resolve(&parts, &cfg.upstream));
 
@@ -565,7 +619,23 @@ async fn handle_proxy_request(
         .as_str()
         .to_string();
 
+    let resp_deadline = Instant::now() + Duration::from_millis(cfg.inference.queue_deadline_ms);
+
     if (is_sse || is_gemini_array_stream) && up_status.is_success() {
+        let stream_resp_permit = match st
+            .resp_budget
+            .acquire_until(8192u64.min(cfg.limits.response_memory_budget_bytes.max(1)), resp_deadline)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = st
+                    .store
+                    .update_request_outcome(request_id, RequestOutcome::FailedAfterDispatch, &cov_str)
+                    .await;
+                return error_response(e, "resp_budget", Some(request_id.to_string()));
+            }
+        };
         return stream_and_restore_sse(
             st,
             up_resp,
@@ -574,10 +644,15 @@ async fn handle_proxy_request(
             protocol,
             is_gemini_array_stream,
             bundle,
+            extracted.previous_response_id,
             cfg.privacy.tool_args_restore_mode,
             cfg.session.idle_ttl_secs,
+            cfg.limits.max_sse_event_bytes,
+            cfg.limits.max_stream_channels,
+            cfg.limits.max_json_depth,
             resolved_sess.returned_session_header,
             stream_permit,
+            stream_resp_permit,
             start_instant,
             detect_us,
             store_us,
@@ -588,21 +663,34 @@ async fn handle_proxy_request(
         .await;
     }
 
-    // Non-streaming JSON response (or upstream error body — still restored!)
-    let up_bytes = match up_resp.bytes().await {
+    // Non-streaming JSON response (or upstream error body — still bounded & restored!)
+    let (up_bytes, mut resp_permit) = match read_bounded_upstream_response(
+        up_resp,
+        cfg.limits.max_restored_response_bytes as u64,
+        &st.resp_budget,
+        resp_deadline,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => {
             let _ = st
                 .store
                 .update_request_outcome(request_id, RequestOutcome::FailedAfterDispatch, &cov_str)
                 .await;
-            return error_response(
-                MaskdError::UpstreamError(format!("upstream body read failed: {e}")),
-                "upstream_read",
-                Some(request_id.to_string()),
-            );
+            return error_response(e, "upstream_read", Some(request_id.to_string()));
         }
     };
+
+    if up_status.is_success()
+        && let Err(e) = maskd_protocol::splicer::scan_json_document(&up_bytes, &json_limits)
+    {
+        let _ = st
+            .store
+            .update_request_outcome(request_id, RequestOutcome::FailedAfterDispatch, &cov_str)
+            .await;
+        return error_response(e, "upstream_json_validate", Some(request_id.to_string()));
+    }
 
     let restored_bytes = if !up_status.is_success() {
         let txt = String::from_utf8_lossy(&up_bytes);
@@ -708,6 +796,13 @@ async fn handle_proxy_request(
         }
     };
 
+    if (restored_bytes.len() as u64) > resp_permit.reserved_bytes()
+        && let Err(e) = resp_permit.try_grow(restored_bytes.len() as u64 - resp_permit.reserved_bytes())
+    {
+        return error_response(e, "resp_budget", Some(request_id.to_string()));
+    }
+    drop(resp_permit);
+
     drop(stream_permit);
     record_proxy_metrics(
         &st,
@@ -762,6 +857,139 @@ async fn handle_proxy_request(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+enum ProtoRestorer {
+    Chat(OpenAiChatSseRestorer),
+    Responses(OpenAiResponsesSseRestorer),
+    Anthropic(AnthropicSseRestorer),
+    GeminiSse(GeminiSseRestorer),
+    GeminiArray(GeminiJsonArrayRestorer),
+}
+
+impl ProtoRestorer {
+    fn buffered_bytes(&self) -> usize {
+        match self {
+            Self::Chat(r) => r.buffered_bytes(),
+            Self::Responses(r) => r.buffered_bytes(),
+            Self::Anthropic(r) => r.buffered_bytes(),
+            Self::GeminiSse(r) => r.buffered_bytes(),
+            Self::GeminiArray(r) => r.buffered_bytes(),
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Chat(r) => r.push_chunk(chunk),
+            Self::Responses(r) => r.push_chunk(chunk),
+            Self::Anthropic(r) => r.push_chunk(chunk),
+            Self::GeminiSse(r) => r.push_chunk(chunk),
+            Self::GeminiArray(r) => r.push_chunk(chunk),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>> {
+        match self {
+            Self::Chat(r) => r.finish(),
+            Self::Responses(r) => r.finish(),
+            Self::Anthropic(r) => r.finish(),
+            Self::GeminiSse(r) => r.finish(),
+            Self::GeminiArray(r) => r.finish(),
+        }
+    }
+}
+
+/// Persist any newly produced lineage IDs, continuation tokens, or signed thinking blocks
+/// BEFORE the corresponding client-visible bytes are emitted to the downstream stream.
+async fn commit_pending_stream_state(
+    st: &ProxyState,
+    restorer: &mut ProtoRestorer,
+    bundle: &maskd_vault::MaskedRequestBundle,
+    previous_response_id: Option<&str>,
+    session_ttl_secs: u64,
+) -> Result<()> {
+    match restorer {
+        ProtoRestorer::Responses(r) => {
+            if let Some(rid) = r.take_uncommitted_response_id() {
+                st.vault
+                    .commit_response_lineage(
+                        &rid,
+                        previous_response_id,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+        }
+        ProtoRestorer::Anthropic(r) => {
+            for rep in r.completed_replays.drain(..) {
+                st.vault
+                    .commit_signed_thinking_block(
+                        &rep.signature,
+                        &rep.upstream_masked_json,
+                        &rep.client_restored_json,
+                        rep.client_fingerprint,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+        }
+        ProtoRestorer::GeminiSse(r) => {
+            if let Some(ctok) = r.take_uncommitted_continuation_token() {
+                st.vault
+                    .commit_continuation_token(
+                        &ctok,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+            for rep in r.completed_replays.drain(..) {
+                st.vault
+                    .commit_gemini_signed_part(
+                        &rep.signature,
+                        &rep.upstream_masked_json,
+                        &rep.client_restored_json,
+                        rep.client_fingerprint,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+        }
+        ProtoRestorer::GeminiArray(r) => {
+            if let Some(ctok) = r.take_uncommitted_continuation_token() {
+                st.vault
+                    .commit_continuation_token(
+                        &ctok,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+            for rep in r.completed_replays.drain(..) {
+                st.vault
+                    .commit_gemini_signed_part(
+                        &rep.signature,
+                        &rep.upstream_masked_json,
+                        &rep.client_restored_json,
+                        rep.client_fingerprint,
+                        &bundle.session,
+                        bundle.authorized_entry_ids.clone(),
+                        session_ttl_secs,
+                    )
+                    .await?;
+            }
+        }
+        ProtoRestorer::Chat(_) => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_and_restore_sse(
     st: ProxyState,
@@ -771,10 +999,15 @@ async fn stream_and_restore_sse(
     protocol: ProtocolKind,
     is_gemini_array: bool,
     bundle: maskd_vault::MaskedRequestBundle,
+    previous_response_id: Option<String>,
     tool_mode: maskd_core::ToolArgsRestoreMode,
     session_ttl_secs: u64,
+    max_sse_event_bytes: usize,
+    max_stream_channels: usize,
+    max_json_depth: usize,
     returned_session_header: Option<String>,
     stream_permit: OwnedSemaphorePermit,
+    mut resp_permit: maskd_core::MemoryPermit,
     start_instant: Instant,
     detect_us: u64,
     store_us: u64,
@@ -796,29 +1029,43 @@ async fn stream_and_restore_sse(
 
     tokio::spawn(async move {
         let _permit_guard = stream_permit; // Held until stream terminates/drops!
-        enum ProtoRestorer {
-            Chat(OpenAiChatSseRestorer),
-            Responses(OpenAiResponsesSseRestorer),
-            Anthropic(AnthropicSseRestorer),
-            GeminiSse(GeminiSseRestorer),
-            GeminiArray(GeminiJsonArrayRestorer),
-        }
         let mut restorer = match (protocol, is_gemini_array) {
-            (ProtocolKind::OpenAiChat, _) => {
-                ProtoRestorer::Chat(OpenAiChatSseRestorer::new(bundle.restore_map.clone(), tool_mode))
-            }
-            (ProtocolKind::OpenAiResponses, _) => ProtoRestorer::Responses(
-                OpenAiResponsesSseRestorer::new(bundle.restore_map.clone(), tool_mode),
+            (ProtocolKind::OpenAiChat, _) => ProtoRestorer::Chat(
+                OpenAiChatSseRestorer::with_limits(
+                    bundle.restore_map.clone(),
+                    tool_mode,
+                    max_sse_event_bytes,
+                    max_stream_channels,
+                ),
             ),
-            (ProtocolKind::GeminiNative, true) => {
-                ProtoRestorer::GeminiArray(GeminiJsonArrayRestorer::new(bundle.restore_map.clone()))
-            }
-            (ProtocolKind::GeminiNative, false) => {
-                ProtoRestorer::GeminiSse(GeminiSseRestorer::new(bundle.restore_map.clone()))
-            }
-            _ => ProtoRestorer::Anthropic(AnthropicSseRestorer::new(
+            (ProtocolKind::OpenAiResponses, _) => ProtoRestorer::Responses(
+                OpenAiResponsesSseRestorer::with_limits(
+                    bundle.restore_map.clone(),
+                    tool_mode,
+                    max_sse_event_bytes,
+                    max_stream_channels,
+                ),
+            ),
+            (ProtocolKind::GeminiNative, true) => ProtoRestorer::GeminiArray(
+                GeminiJsonArrayRestorer::with_limits(
+                    bundle.restore_map.clone(),
+                    max_sse_event_bytes,
+                    max_json_depth,
+                    max_stream_channels,
+                ),
+            ),
+            (ProtocolKind::GeminiNative, false) => ProtoRestorer::GeminiSse(
+                GeminiSseRestorer::with_limits(
+                    bundle.restore_map.clone(),
+                    max_sse_event_bytes,
+                    max_stream_channels,
+                ),
+            ),
+            _ => ProtoRestorer::Anthropic(AnthropicSseRestorer::with_limits(
                 bundle.restore_map.clone(),
                 tool_mode,
+                max_sse_event_bytes,
+                max_stream_channels,
             )),
         };
 
@@ -826,15 +1073,56 @@ async fn stream_and_restore_sse(
         while let Some(chunk_res) = byte_stream.next().await {
             match chunk_res {
                 Ok(chunk) => {
-                    let restored = match &mut restorer {
-                        ProtoRestorer::Chat(r) => r.push_chunk(&chunk),
-                        ProtoRestorer::Responses(r) => r.push_chunk(&chunk),
-                        ProtoRestorer::Anthropic(r) => r.push_chunk(&chunk),
-                        ProtoRestorer::GeminiSse(r) => r.push_chunk(&chunk),
-                        ProtoRestorer::GeminiArray(r) => r.push_chunk(&chunk),
-                    };
-                    match restored {
+                    let needed = chunk.len().saturating_add(restorer.buffered_bytes()) as u64;
+                    if needed > resp_permit.reserved_bytes()
+                        && let Err(e) = resp_permit.try_grow(needed - resp_permit.reserved_bytes())
+                    {
+                        outcome = RequestOutcome::FailedAfterDispatch;
+                        if !is_gemini_array {
+                            let err_sse = format!("event: error\ndata: {{\"error\":\"{}\"}}\n\n", e.machine_code());
+                            let _ = tx.send(Ok(Bytes::from(err_sse))).await;
+                        }
+                        break;
+                    }
+                    match restorer.push_chunk(&chunk) {
                         Ok(out_bytes) => {
+                            let post_needed =
+                                out_bytes.len().saturating_add(restorer.buffered_bytes()) as u64;
+                            if post_needed > resp_permit.reserved_bytes()
+                                && let Err(e) =
+                                    resp_permit.try_grow(post_needed - resp_permit.reserved_bytes())
+                            {
+                                outcome = RequestOutcome::FailedAfterDispatch;
+                                if !is_gemini_array {
+                                    let err_sse = format!(
+                                        "event: error\ndata: {{\"error\":\"{}\"}}\n\n",
+                                        e.machine_code()
+                                    );
+                                    let _ = tx.send(Ok(Bytes::from(err_sse))).await;
+                                }
+                                break;
+                            }
+                            // Persist newly observed lineage/continuation/signed-block state
+                            // BEFORE sending the client-visible bytes that reveal them!
+                            if let Err(e) = commit_pending_stream_state(
+                                &st,
+                                &mut restorer,
+                                &bundle,
+                                previous_response_id.as_deref(),
+                                session_ttl_secs,
+                            )
+                            .await
+                            {
+                                outcome = RequestOutcome::FailedAfterDispatch;
+                                if !is_gemini_array {
+                                    let err_sse = format!(
+                                        "event: error\ndata: {{\"error\":\"{}\"}}\n\n",
+                                        e.machine_code()
+                                    );
+                                    let _ = tx.send(Ok(Bytes::from(err_sse))).await;
+                                }
+                                break;
+                            }
                             if !out_bytes.is_empty() && tx.send(Ok(Bytes::from(out_bytes))).await.is_err()
                             {
                                 outcome = RequestOutcome::Cancelled;
@@ -859,137 +1147,43 @@ async fn stream_and_restore_sse(
         }
 
         if outcome == RequestOutcome::Completed {
-            // Persist lineage / signed blocks / continuationToken BEFORE flushing terminal frame!
-            match &mut restorer {
-                ProtoRestorer::Responses(r) => {
-                    if let Some(rid) = r.observed_response_id.clone()
-                        && st
-                            .vault
-                            .commit_response_lineage(
-                                &rid,
-                                None,
-                                &bundle.session,
-                                bundle.authorized_entry_ids.clone(),
-                                session_ttl_secs,
-                            )
-                            .await
-                            .is_err()
-                        {
-                            outcome = RequestOutcome::FailedAfterDispatch;
+            match restorer.finish() {
+                Ok(tail) => {
+                    if let Err(e) = commit_pending_stream_state(
+                        &st,
+                        &mut restorer,
+                        &bundle,
+                        previous_response_id.as_deref(),
+                        session_ttl_secs,
+                    )
+                    .await
+                    {
+                        outcome = RequestOutcome::FailedAfterDispatch;
+                        if !is_gemini_array {
+                            let err_sse = format!(
+                                "event: error\ndata: {{\"error\":\"{}\"}}\n\n",
+                                e.machine_code()
+                            );
+                            let _ = tx.send(Ok(Bytes::from(err_sse))).await;
                         }
-                }
-                ProtoRestorer::Anthropic(r) => {
-                    for rep in r.completed_replays.drain(..) {
-                        if st
-                            .vault
-                            .commit_signed_thinking_block(
-                                &rep.signature,
-                                &rep.upstream_masked_json,
-                                &rep.client_restored_json,
-                                rep.client_fingerprint,
-                                &bundle.session,
-                                bundle.authorized_entry_ids.clone(),
-                                session_ttl_secs,
-                            )
-                            .await
-                            .is_err()
-                        {
-                            outcome = RequestOutcome::FailedAfterDispatch;
-                            break;
-                        }
+                    } else if !tail.is_empty() {
+                        let _ = tx.send(Ok(Bytes::from(tail))).await;
                     }
                 }
-                ProtoRestorer::GeminiSse(r) => {
-                    if let Some(ctok) = r.observed_continuation_token.take()
-                        && st
-                            .vault
-                            .commit_continuation_token(
-                                &ctok,
-                                &bundle.session,
-                                bundle.authorized_entry_ids.clone(),
-                                session_ttl_secs,
-                            )
-                            .await
-                            .is_err()
-                        {
-                            outcome = RequestOutcome::FailedAfterDispatch;
-                        }
-                    if outcome == RequestOutcome::Completed {
-                        for rep in r.completed_replays.drain(..) {
-                            if st
-                                .vault
-                                .commit_gemini_signed_part(
-                                    &rep.signature,
-                                    &rep.upstream_masked_json,
-                                    &rep.client_restored_json,
-                                    rep.client_fingerprint,
-                                    &bundle.session,
-                                    bundle.authorized_entry_ids.clone(),
-                                    session_ttl_secs,
-                                )
-                                .await
-                                .is_err()
-                            {
-                                outcome = RequestOutcome::FailedAfterDispatch;
-                                break;
-                            }
-                        }
+                Err(e) => {
+                    outcome = RequestOutcome::FailedAfterDispatch;
+                    if !is_gemini_array {
+                        let err_sse = format!(
+                            "event: error\ndata: {{\"error\":\"{}\"}}\n\n",
+                            e.machine_code()
+                        );
+                        let _ = tx.send(Ok(Bytes::from(err_sse))).await;
                     }
                 }
-                ProtoRestorer::GeminiArray(r) => {
-                    if let Some(ctok) = r.observed_continuation_token.take()
-                        && st
-                            .vault
-                            .commit_continuation_token(
-                                &ctok,
-                                &bundle.session,
-                                bundle.authorized_entry_ids.clone(),
-                                session_ttl_secs,
-                            )
-                            .await
-                            .is_err()
-                        {
-                            outcome = RequestOutcome::FailedAfterDispatch;
-                        }
-                    if outcome == RequestOutcome::Completed {
-                        for rep in r.completed_replays.drain(..) {
-                            if st
-                                .vault
-                                .commit_gemini_signed_part(
-                                    &rep.signature,
-                                    &rep.upstream_masked_json,
-                                    &rep.client_restored_json,
-                                    rep.client_fingerprint,
-                                    &bundle.session,
-                                    bundle.authorized_entry_ids.clone(),
-                                    session_ttl_secs,
-                                )
-                                .await
-                                .is_err()
-                            {
-                                outcome = RequestOutcome::FailedAfterDispatch;
-                                break;
-                            }
-                        }
-                    }
-                }
-                ProtoRestorer::Chat(_) => {}
-            }
-
-            if outcome == RequestOutcome::Completed {
-                let tail = match &mut restorer {
-                    ProtoRestorer::Chat(r) => r.finish(),
-                    ProtoRestorer::Responses(r) => r.finish(),
-                    ProtoRestorer::Anthropic(r) => r.finish(),
-                    ProtoRestorer::GeminiSse(r) => r.finish(),
-                    ProtoRestorer::GeminiArray(r) => r.finish(),
-                };
-                if let Ok(t) = tail
-                    && !t.is_empty() {
-                        let _ = tx.send(Ok(Bytes::from(t))).await;
-                    }
             }
         }
+
+        drop(resp_permit);
 
         record_proxy_metrics(
             &st,
@@ -1065,16 +1259,25 @@ async fn execute_zero_copy_bypass(
     upstream_base: &str,
     downstream_path: &str,
     query: &str,
+    is_passthrough: bool,
     request_id: Uuid,
     start_instant: Instant,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    let upstream_url = join_upstream_url(upstream_base, downstream_path, query);
     let mut up_headers = convert_headers(&parts.headers);
+    let canonical_query = match canonicalize_auth_for_upstream(&mut up_headers, query) {
+        Ok(q) => q,
+        Err(e) => return error_response(e, "auth", Some(request_id.to_string())),
+    };
+    let upstream_url = join_upstream_url(upstream_base, downstream_path, &canonical_query);
     strip_bypass_headers(&mut up_headers);
     client_ip::set_headers(&mut up_headers, client_ip::resolve(&parts, &cfg.upstream));
 
-    let req_body = reqwest::Body::wrap_stream(body.into_data_stream());
+    let req_body = if is_passthrough {
+        reqwest::Body::from(Bytes::new())
+    } else {
+        reqwest::Body::wrap_stream(body.into_data_stream())
+    };
     let up_resp = match cfg
         .http_client
         .request(parts.method, &upstream_url)
@@ -1160,8 +1363,14 @@ async fn handle_responses_ws(
     query: String,
     subject_id: String,
     policy_name: String,
+    daily_quota: Option<u64>,
     request_id: Uuid,
 ) -> Response {
+    let mut canon_hdrs = convert_headers(&headers);
+    let canonical_query = match canonicalize_auth_for_upstream(&mut canon_hdrs, &query) {
+        Ok(q) => q,
+        Err(e) => return error_response(e, "auth", Some(request_id.to_string())),
+    };
     let ws_url = if upstream_base.starts_with("https://") {
         upstream_base.replacen("https://", "wss://", 1)
     } else if upstream_base.starts_with("http://") {
@@ -1169,7 +1378,7 @@ async fn handle_responses_ws(
     } else {
         upstream_base
     };
-    let full_ws_url = join_upstream_url(&ws_url, &downstream_path, &query);
+    let full_ws_url = join_upstream_url(&ws_url, &downstream_path, &canonical_query);
 
     let resolved = match resolve_session(
         &cfg,
@@ -1187,20 +1396,33 @@ async fn handle_responses_ws(
     };
 
     ws_upgrade.on_upgrade(move |client_ws| async move {
-        if let Err(e) = run_ws_bridge(st, cfg, client_ws, full_ws_url, headers, resolved.handle, policy_name).await {
+        if let Err(e) = run_ws_bridge(
+            st,
+            cfg,
+            client_ws,
+            full_ws_url,
+            canon_hdrs,
+            resolved.handle,
+            policy_name,
+            daily_quota,
+        )
+        .await
+        {
             tracing::warn!(error = %e, "responses WS bridge ended with error");
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_bridge(
     st: ProxyState,
     cfg: Arc<ProxyConfig>,
     client_ws: WebSocket,
     full_ws_url: String,
-    headers: HeaderMap,
+    headers: reqwest::header::HeaderMap,
     session: maskd_vault::SessionHandle,
     policy_name: String,
+    daily_quota: Option<u64>,
 ) -> Result<()> {
     let mut req_builder = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(&full_ws_url)
         .map_err(|e| MaskdError::UpstreamError(format!("invalid ws url: {e}")))?;
@@ -1245,8 +1467,10 @@ async fn run_ws_bridge(
         max_nodes: cfg.limits.max_json_nodes,
     };
 
-    let mux = Arc::new(tokio::sync::Mutex::new(ResponsesWsMux::new(
+    let mux = Arc::new(tokio::sync::Mutex::new(ResponsesWsMux::with_limits(
         cfg.privacy.tool_args_restore_mode,
+        cfg.limits.max_sse_event_bytes,
+        cfg.limits.max_stream_channels,
     )));
     let ws_permits: Arc<tokio::sync::Mutex<HashMap<String, OwnedSemaphorePermit>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -1268,10 +1492,47 @@ async fn run_ws_bridge(
     let sess_up = session.clone();
     let tx_up = to_client_tx.clone();
     let ttl_secs = cfg.session.idle_ttl_secs;
+    let max_up_frame_bytes = cfg.limits.max_restored_response_bytes as u64;
+    let up_queue_ms = cfg.inference.queue_deadline_ms;
+    let up_json_limits = json_limits.clone();
     let upstream_reader = tokio::spawn(async move {
         while let Some(msg_res) = up_stream.next().await {
             match msg_res {
                 Ok(TungMsg::Text(txt)) => {
+                    if (txt.len() as u64) > max_up_frame_bytes {
+                        let err_json = serde_json::json!({
+                            "type": "error",
+                            "error": {"code": "maskd_payload_too_large", "message": "upstream WS frame exceeds max_restored_response_bytes"}
+                        });
+                        let _ = tx_up.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                        break;
+                    }
+                    let up_deadline = Instant::now() + Duration::from_millis(up_queue_ms);
+                    let _up_frame_permit = match st_up
+                        .resp_budget
+                        .acquire_until((txt.len() as u64).max(1), up_deadline)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let err_json = serde_json::json!({
+                                "type": "error",
+                                "error": {"code": e.machine_code(), "message": e.to_string()}
+                            });
+                            let _ = tx_up.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                            break;
+                        }
+                    };
+                    if let Err(e) =
+                        maskd_protocol::splicer::scan_json_document(txt.as_bytes(), &up_json_limits)
+                    {
+                        let err_json = serde_json::json!({
+                            "type": "error",
+                            "error": {"code": e.machine_code(), "message": e.to_string()}
+                        });
+                        let _ = tx_up.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                        break;
+                    }
                     let processed = {
                         let mut m = mux_up.lock().await;
                         m.process_upstream_frame(&txt)
@@ -1283,7 +1544,7 @@ async fn run_ws_bridge(
                                     let m = mux_up.lock().await;
                                     m.inherited_entries_for(&rid)
                                 };
-                                let _ = st_up
+                                if let Err(e) = st_up
                                     .vault
                                     .commit_response_lineage(
                                         &rid,
@@ -1292,7 +1553,15 @@ async fn run_ws_bridge(
                                         entries,
                                         ttl_secs,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    let err_json = serde_json::json!({
+                                        "type": "error",
+                                        "error": {"code": e.machine_code(), "message": format!("failed persisting WS response lineage: {e}")}
+                                    });
+                                    let _ = tx_up.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                    break;
+                                }
                             }
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&restored_txt) {
                                 let ev = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
@@ -1305,14 +1574,23 @@ async fn run_ws_bridge(
                                 if matches!(ev, "response.completed" | "response.failed" | "error")
                                     || (ev == "response.incomplete" && !is_steered)
                                 {
-                                    let sid = v
-                                        .get("stream_id")
-                                        .and_then(|s| s.as_str())
-                                        .unwrap_or("default")
-                                        .to_string();
-                                    let mut guard = permits_up.lock().await;
-                                    if guard.remove(&sid).is_none() && guard.len() == 1 {
-                                        guard.clear();
+                                    let raw_sid = v.get("stream_id").and_then(|s| s.as_str());
+                                    let raw_rid = v
+                                        .get("response")
+                                        .and_then(|r| r.get("id"))
+                                        .or_else(|| v.get("response_id"))
+                                        .and_then(|s| s.as_str());
+                                    let resolved_sid = {
+                                        let mut m = mux_up.lock().await;
+                                        let sid = m.resolve_stream_id(raw_sid, raw_rid);
+                                        if let Some(ref s) = sid {
+                                            m.finish_stream(s);
+                                        }
+                                        sid
+                                    };
+                                    if let Some(sid) = resolved_sid {
+                                        let mut guard = permits_up.lock().await;
+                                        guard.remove(&sid);
                                     }
                                 }
                             }
@@ -1343,10 +1621,25 @@ async fn run_ws_bridge(
         }
     });
 
-    // Client -> Upstream reader loop (executes full scan + commit barrier per logical message)
+    // Client -> Upstream reader loop (executes session revalidation + full scan + quota + commit barrier per logical message)
     while let Some(msg_res) = cli_stream.next().await {
         match msg_res {
             Ok(AxumWsMsg::Text(txt)) => {
+                // Re-validate session revocation, generation, idle/absolute expiry on EVERY turn!
+                if let Err(e) = st
+                    .vault
+                    .validate_and_renew_session(&session, cfg.session.idle_ttl_secs)
+                    .await
+                {
+                    let err_json = serde_json::json!({
+                        "type": "error",
+                        "error": {"code": e.machine_code(), "message": e.to_string()}
+                    });
+                    let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                    let _ = to_client_tx.send(AxumWsMsg::Close(None)).await;
+                    let _ = up_sink.send(TungMsg::Close(None)).await;
+                    break;
+                }
                 if (txt.len() as u64) > cfg.limits.max_body_bytes {
                     let err_json = serde_json::json!({
                         "type": "error",
@@ -1356,7 +1649,7 @@ async fn run_ws_bridge(
                     continue;
                 }
                 let deadline = Instant::now() + Duration::from_millis(cfg.inference.queue_deadline_ms);
-                let _frame_budget = match st.req_budget.acquire_until((txt.len() as u64).max(1), deadline).await {
+                let mut frame_budget = match st.req_budget.acquire_until((txt.len() as u64).max(1), deadline).await {
                     Ok(p) => p,
                     Err(e) => {
                         let err_json = serde_json::json!({
@@ -1393,6 +1686,38 @@ async fn run_ws_bridge(
                         raw_bytes,
                     } => {
                         let turn_t0 = Instant::now();
+                        // Reject duplicate active stream_id BEFORE allocating permit or clobbering state
+                        let duplicate = {
+                            let m = mux.lock().await;
+                            m.has_active_stream(&stream_id)
+                        } || ws_permits.lock().await.contains_key(&stream_id);
+                        if duplicate {
+                            let err_json = serde_json::json!({
+                                "type": "error",
+                                "error": {
+                                    "code": "maskd_duplicate_stream_id",
+                                    "message": format!("stream_id '{stream_id}' already has an active stream")
+                                }
+                            });
+                            let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                            continue;
+                        }
+                        let quota_res = if let Some(quota) = daily_quota {
+                            let est = (extracted.coverage.scanned_text_bytes / 4).max(1);
+                            match reserve_daily_quota(&st, &session.subject_id, quota, est).await {
+                                Ok(r) => Some(r),
+                                Err(e) => {
+                                    let err_json = serde_json::json!({
+                                        "type": "error",
+                                        "error": {"code": e.machine_code(), "message": e.to_string()}
+                                    });
+                                    let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let stream_permit = match st.active_streams.clone().try_acquire_owned() {
                             Ok(p) => p,
                             Err(_) => {
@@ -1412,7 +1737,13 @@ async fn run_ws_bridge(
                         let iso = format!("{}:{}", session.subject_id, session.session_id);
                         let det = match tokio::time::timeout(
                             detect_timeout,
-                            st.pipeline.detect_all(&iso, &extracted.units, &policy, deadline),
+                            st.pipeline.detect_all_with_budget(
+                                &iso,
+                                &extracted.units,
+                                &policy,
+                                deadline,
+                                Some(&mut frame_budget),
+                            ),
                         )
                         .await
                         {
@@ -1435,6 +1766,29 @@ async fn run_ws_bridge(
                             }
                         };
                         let det_us = det_t0.elapsed().as_micros() as u64;
+                        if let Some((day, reserved)) = quota_res {
+                            let actual = if det.opf_tokens > 0 {
+                                det.opf_tokens
+                            } else {
+                                (extracted.coverage.scanned_text_bytes / 4).max(1)
+                            };
+                            if let Err(e) = reconcile_daily_quota(
+                                &st,
+                                &session.subject_id,
+                                day,
+                                reserved,
+                                actual,
+                            )
+                            .await
+                            {
+                                let err_json = serde_json::json!({
+                                    "type": "error",
+                                    "error": {"code": e.machine_code(), "message": e.to_string()}
+                                });
+                                let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                continue;
+                            }
+                        }
                         let mut inherited = Vec::new();
                         if let Some(prev) = &extracted.previous_response_id {
                             inherited = {
@@ -1471,16 +1825,23 @@ async fn run_ws_bridge(
                             return Err(MaskdError::Internal("WS dispatch barrier verification failed".into()));
                         }
                         {
-                            let mut guard = ws_permits.lock().await;
-                            guard.insert(stream_id.clone(), stream_permit);
-                        }
-                        {
                             let mut m = mux.lock().await;
-                            m.register_create(
+                            if let Err(e) = m.register_create(
                                 &stream_id,
                                 bundle.restore_map,
                                 bundle.authorized_entry_ids,
-                            );
+                            ) {
+                                let err_json = serde_json::json!({
+                                    "type": "error",
+                                    "error": {"code": e.machine_code(), "message": e.to_string()}
+                                });
+                                let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                continue;
+                            }
+                        }
+                        {
+                            let mut guard = ws_permits.lock().await;
+                            guard.insert(stream_id.clone(), stream_permit);
                         }
                         let spliced = apply_rewrite_plan(&raw_bytes, &extracted.plan, &bundle.edits, &[])?;
                         let masked = flatten_chunks(&spliced);
@@ -1521,6 +1882,22 @@ async fn run_ws_bridge(
                         raw_bytes,
                     } => {
                         let turn_t0 = Instant::now();
+                        let quota_res = if let Some(quota) = daily_quota {
+                            let est = (extracted.coverage.scanned_text_bytes / 4).max(1);
+                            match reserve_daily_quota(&st, &session.subject_id, quota, est).await {
+                                Ok(r) => Some(r),
+                                Err(e) => {
+                                    let err_json = serde_json::json!({
+                                        "type": "error",
+                                        "error": {"code": e.machine_code(), "message": e.to_string()}
+                                    });
+                                    let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let det_t0 = Instant::now();
                         let detect_timeout = effective_detect_timeout(
                             policy.timeout_ms,
@@ -1529,7 +1906,13 @@ async fn run_ws_bridge(
                         let iso = format!("{}:{}", session.subject_id, session.session_id);
                         let det = tokio::time::timeout(
                             detect_timeout,
-                            st.pipeline.detect_all(&iso, &extracted.units, &policy, deadline),
+                            st.pipeline.detect_all_with_budget(
+                                &iso,
+                                &extracted.units,
+                                &policy,
+                                deadline,
+                                Some(&mut frame_budget),
+                            ),
                         )
                         .await
                         .map_err(|_| MaskdError::ServiceUnavailable {
@@ -1537,6 +1920,29 @@ async fn run_ws_bridge(
                             message: "WS steer detection exceeded policy timeout".into(),
                         })??;
                         let det_us = det_t0.elapsed().as_micros() as u64;
+                        if let Some((day, reserved)) = quota_res {
+                            let actual = if det.opf_tokens > 0 {
+                                det.opf_tokens
+                            } else {
+                                (extracted.coverage.scanned_text_bytes / 4).max(1)
+                            };
+                            if let Err(e) = reconcile_daily_quota(
+                                &st,
+                                &session.subject_id,
+                                day,
+                                reserved,
+                                actual,
+                            )
+                            .await
+                            {
+                                let err_json = serde_json::json!({
+                                    "type": "error",
+                                    "error": {"code": e.machine_code(), "message": e.to_string()}
+                                });
+                                let _ = to_client_tx.send(AxumWsMsg::Text(err_json.to_string().into())).await;
+                                continue;
+                            }
+                        }
                         let inherited = {
                             let m = mux.lock().await;
                             m.inherited_entries_for(&target_response_id)
@@ -1613,7 +2019,8 @@ async fn run_ws_bridge(
     }
 
     upstream_reader.abort();
-    writer_handle.abort();
+    drop(to_client_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(500), writer_handle).await;
     Ok(())
 }
 
@@ -1622,12 +2029,8 @@ async fn run_ws_bridge(
 #[derive(Deserialize)]
 struct DetectReq {
     text: String,
-    #[serde(default = "default_policy_str")]
-    policy: String,
-}
-
-fn default_policy_str() -> String {
-    "default".into()
+    #[serde(default)]
+    policy: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1636,23 +2039,14 @@ struct DetectResp {
     opf_tokens: u64,
 }
 
-async fn enforce_daily_quota(st: &ProxyState, subject_id: &str, quota: u64) -> Result<()> {
+async fn check_daily_quota_fast(st: &ProxyState, subject_id: &str, quota: u64) -> Result<()> {
     let day = current_utc_day_key();
+    let used = st.store.get_daily_quota_usage(subject_id, day).await?;
     let day_key = (subject_id.to_string(), day);
-    let cached = st
-        .daily_usage
-        .get(&day_key)
-        .map(|v| v.load(Ordering::Relaxed));
-    let used = match cached {
-        Some(v) => v,
-        None => {
-            let db_val = st.store.get_daily_quota_usage(subject_id, day).await?;
-            st.daily_usage
-                .entry(day_key)
-                .or_insert_with(|| Arc::new(AtomicU64::new(db_val)));
-            db_val
-        }
-    };
+    st.daily_usage
+        .entry(day_key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(used)))
+        .store(used, Ordering::Relaxed);
     if used >= quota {
         return Err(MaskdError::Overloaded {
             code: "maskd_daily_quota_exceeded",
@@ -1663,33 +2057,94 @@ async fn enforce_daily_quota(st: &ProxyState, subject_id: &str, quota: u64) -> R
     Ok(())
 }
 
-async fn charge_daily_quota(st: &ProxyState, subject_id: &str, billed: u64) {
+async fn reserve_daily_quota(
+    st: &ProxyState,
+    subject_id: &str,
+    quota: u64,
+    estimated_tokens: u64,
+) -> Result<(i32, u64)> {
     let day = current_utc_day_key();
-    let total = match st.store.add_daily_quota_usage(subject_id, day, billed).await {
-        Ok(t) => Some(t),
-        Err(e) => {
-            tracing::warn!(error = %e, subject_id, "failed persisting daily quota usage");
-            None
-        }
-    };
+    let amount = estimated_tokens.max(1);
+    let new_total = st
+        .store
+        .reserve_daily_quota(subject_id, day, amount, quota)
+        .await?;
     let day_key = (subject_id.to_string(), day);
-    let counter = st
-        .daily_usage
+    st.daily_usage
         .entry(day_key)
-        .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-        .clone();
-    if let Some(t) = total {
-        counter.store(t, Ordering::Relaxed);
-    } else {
-        counter.fetch_add(billed, Ordering::Relaxed);
+        .or_insert_with(|| Arc::new(AtomicU64::new(new_total)))
+        .store(new_total, Ordering::Relaxed);
+    Ok((day, amount))
+}
+
+async fn reconcile_daily_quota(
+    st: &ProxyState,
+    subject_id: &str,
+    day: i32,
+    reserved: u64,
+    actual: u64,
+) -> Result<()> {
+    let actual = actual.max(1);
+    if actual == reserved {
+        return Ok(());
     }
+    let new_total = st
+        .store
+        .reconcile_daily_quota(subject_id, day, reserved, actual)
+        .await?;
+    let day_key = (subject_id.to_string(), day);
+    st.daily_usage
+        .entry(day_key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(new_total)))
+        .store(new_total, Ordering::Relaxed);
+    Ok(())
 }
 
 struct UtilityAuthContext<T> {
     subject_id: String,
     policy_name: String,
+    authenticated_session: Option<String>,
+    policy_locked: bool,
     daily_quota: Option<u64>,
+    req_permit: maskd_core::MemoryPermit,
     payload: T,
+}
+
+fn resolve_utility_policy<'a>(
+    ctx_policy: &'a str,
+    policy_locked: bool,
+    requested: Option<&'a str>,
+) -> Result<&'a str> {
+    if let Some(req_pol) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if policy_locked && req_pol != ctx_policy {
+            return Err(MaskdError::Forbidden(
+                "request body cannot override authenticated policy".into(),
+            ));
+        }
+        return Ok(req_pol);
+    }
+    Ok(ctx_policy)
+}
+
+fn resolve_utility_session(
+    authenticated_session: Option<&str>,
+    requested: Option<&str>,
+) -> Result<String> {
+    if let Some(bound) = authenticated_session {
+        if let Some(req_sess) = requested.map(str::trim).filter(|s| !s.is_empty())
+            && req_sess != bound
+        {
+            return Err(MaskdError::Forbidden(
+                "request body cannot override authenticated session_id".into(),
+            ));
+        }
+        return Ok(bound.to_string());
+    }
+    let raw = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("utility-default");
+    validate_external_session_token(raw)
 }
 
 async fn authorize_and_read_utility<T: serde::de::DeserializeOwned>(
@@ -1704,40 +2159,74 @@ async fn authorize_and_read_utility<T: serde::de::DeserializeOwned>(
         .unwrap_or_default();
     let (parts, body) = req.into_parts();
 
-    let (subject_id, policy_name, daily_quota) =
-        if let Some((tenant, policy, _sess)) = try_verify_signed_headers(&cfg, &parts.headers)? {
-            (tenant, policy, None)
+    let (subject_id, policy_name, authenticated_session, policy_locked, daily_quota) =
+        if let Some((tenant, policy, sess)) = try_verify_signed_headers(&cfg, &parts.headers)? {
+            (tenant, policy, Some(sess), true, None)
+        } else if cfg.mode == RuntimeMode::Serve {
+            // In `serve` mode, ALWAYS require verified signed headers or an enabled KeySelectorRecord
+            // regardless of `privacy.selection` (`all` or `key_allowlist`).
+            let keys = extract_api_keys(&parts.headers, &query)?;
+            let mut matched = None;
+            for key in &keys {
+                let fps = st.vault.selector_fingerprints(key)?;
+                if let Some(sel) = st.store.lookup_selector_cached(&fps) {
+                    matched = Some(sel);
+                    break;
+                }
+            }
+            let Some(sel) = matched else {
+                return Err(MaskdError::Unauthorized(
+                    "utility API in serve mode requires an authorized API key selector or signed tenant headers"
+                        .into(),
+                ));
+            };
+            (
+                sel.subject_id,
+                sel.policy_name,
+                None,
+                true,
+                sel.daily_token_quota,
+            )
         } else {
             match decide_auth(&cfg, &parts.headers, &query, &st.store, &st.vault, "default")? {
                 AuthDecision::Protected {
                     subject_id,
                     policy_name,
                     selector,
-                } => (
-                    subject_id,
-                    policy_name,
-                    selector.and_then(|s| s.daily_token_quota),
-                ),
+                } => {
+                    let locked = selector.is_some();
+                    (
+                        subject_id,
+                        policy_name,
+                        None,
+                        locked,
+                        selector.and_then(|s| s.daily_token_quota),
+                    )
+                }
                 AuthDecision::Bypass { .. } => {
-                    if cfg.mode == RuntimeMode::Serve
-                        || cfg.privacy.selection == KeySelectionMode::KeyAllowlist
-                    {
+                    if cfg.privacy.selection == KeySelectionMode::KeyAllowlist {
                         return Err(MaskdError::Unauthorized(
                             "utility API requires an authorized API key or signed tenant headers"
                                 .into(),
                         ));
                     }
-                    ("local-default".to_string(), "default".to_string(), None)
+                    (
+                        "local-default".to_string(),
+                        "default".to_string(),
+                        None,
+                        false,
+                        None,
+                    )
                 }
             }
         };
 
     if let Some(q) = daily_quota {
-        enforce_daily_quota(st, &subject_id, q).await?;
+        check_daily_quota_fast(st, &subject_id, q).await?;
     }
 
     let deadline = Instant::now() + Duration::from_millis(cfg.inference.queue_deadline_ms);
-    let (raw_body, _permit) = read_bounded_body(
+    let (raw_body, req_permit) = read_bounded_body(
         &parts.headers,
         body,
         cfg.limits.max_body_bytes,
@@ -1755,22 +2244,28 @@ async fn authorize_and_read_utility<T: serde::de::DeserializeOwned>(
     Ok(UtilityAuthContext {
         subject_id,
         policy_name,
+        authenticated_session,
+        policy_locked,
         daily_quota,
+        req_permit,
         payload,
     })
 }
 
 async fn handle_utility_detect(State(st): State<ProxyState>, req: Request) -> Response {
-    let ctx: UtilityAuthContext<DetectReq> = match authorize_and_read_utility(&st, req).await {
+    let mut ctx: UtilityAuthContext<DetectReq> = match authorize_and_read_utility(&st, req).await {
         Ok(c) => c,
         Err(e) => return error_response(e, "utility_detect", None),
     };
-    let cfg = st.config.load();
-    let policy_key = if ctx.payload.policy.is_empty() {
-        ctx.policy_name.as_str()
-    } else {
-        ctx.payload.policy.as_str()
+    let policy_key = match resolve_utility_policy(
+        &ctx.policy_name,
+        ctx.policy_locked,
+        ctx.payload.policy.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return error_response(e, "utility_detect", None),
     };
+    let cfg = st.config.load();
     let policy = cfg
         .policies
         .get(policy_key)
@@ -1778,6 +2273,15 @@ async fn handle_utility_detect(State(st): State<ProxyState>, req: Request) -> Re
         .cloned()
         .unwrap_or_default();
     let text_len = ctx.payload.text.len() as u64;
+    let quota_res = if let Some(quota) = ctx.daily_quota {
+        let est = (text_len / 4).max(1);
+        match reserve_daily_quota(&st, &ctx.subject_id, quota, est).await {
+            Ok(r) => Some(r),
+            Err(e) => return error_response(e, "utility_detect", None),
+        }
+    } else {
+        None
+    };
     let unit = ScanUnit {
         unit_id: 0,
         field_context: "utility.detect".into(),
@@ -1788,7 +2292,13 @@ async fn handle_utility_detect(State(st): State<ProxyState>, req: Request) -> Re
     let iso = format!("{}:utility-detect", ctx.subject_id);
     let out = match tokio::time::timeout(
         timeout,
-        st.pipeline.detect_all(&iso, &[unit], &policy, deadline),
+        st.pipeline.detect_all_with_budget(
+            &iso,
+            &[unit],
+            &policy,
+            deadline,
+            Some(&mut ctx.req_permit),
+        ),
     )
     .await
     {
@@ -1805,13 +2315,15 @@ async fn handle_utility_detect(State(st): State<ProxyState>, req: Request) -> Re
             );
         }
     };
-    if ctx.daily_quota.is_some() {
-        let billed = if out.opf_tokens > 0 {
+    if let Some((day, reserved)) = quota_res {
+        let actual = if out.opf_tokens > 0 {
             out.opf_tokens
         } else {
             (text_len / 4).max(1)
         };
-        charge_daily_quota(&st, &ctx.subject_id, billed).await;
+        if let Err(e) = reconcile_daily_quota(&st, &ctx.subject_id, day, reserved, actual).await {
+            return error_response(e, "utility_detect", None);
+        }
     }
     (
         StatusCode::OK,
@@ -1826,14 +2338,10 @@ async fn handle_utility_detect(State(st): State<ProxyState>, req: Request) -> Re
 #[derive(Deserialize)]
 struct MaskReq {
     text: String,
-    #[serde(default = "default_util_session")]
-    session_id: String,
     #[serde(default)]
-    policy: String,
-}
-
-fn default_util_session() -> String {
-    "utility-default".into()
+    session_id: Option<String>,
+    #[serde(default)]
+    policy: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1845,26 +2353,42 @@ struct MaskResp {
 }
 
 async fn handle_utility_mask(State(st): State<ProxyState>, req: Request) -> Response {
-    let ctx: UtilityAuthContext<MaskReq> = match authorize_and_read_utility(&st, req).await {
+    let mut ctx: UtilityAuthContext<MaskReq> = match authorize_and_read_utility(&st, req).await {
         Ok(c) => c,
         Err(e) => return error_response(e, "utility_mask", None),
     };
-    let sess_token = match validate_external_session_token(&ctx.payload.session_id) {
+    let sess_token = match resolve_utility_session(
+        ctx.authenticated_session.as_deref(),
+        ctx.payload.session_id.as_deref(),
+    ) {
         Ok(s) => s,
         Err(e) => return error_response(e, "utility_mask", None),
     };
-    let cfg = st.config.load();
-    let policy_key = if ctx.payload.policy.is_empty() {
-        ctx.policy_name.as_str()
-    } else {
-        ctx.payload.policy.as_str()
+    let policy_key = match resolve_utility_policy(
+        &ctx.policy_name,
+        ctx.policy_locked,
+        ctx.payload.policy.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return error_response(e, "utility_mask", None),
     };
+    let cfg = st.config.load();
     let policy = cfg
         .policies
         .get(policy_key)
         .or_else(|| cfg.policies.get("default"))
         .cloned()
         .unwrap_or_default();
+    let text_len = ctx.payload.text.len() as u64;
+    let quota_res = if let Some(quota) = ctx.daily_quota {
+        let est = (text_len / 4).max(1);
+        match reserve_daily_quota(&st, &ctx.subject_id, quota, est).await {
+            Ok(r) => Some(r),
+            Err(e) => return error_response(e, "utility_mask", None),
+        }
+    } else {
+        None
+    };
     let sess = match st
         .vault
         .open_session(
@@ -1879,7 +2403,6 @@ async fn handle_utility_mask(State(st): State<ProxyState>, req: Request) -> Resp
         Ok(s) => s,
         Err(e) => return error_response(e, "utility_mask", None),
     };
-    let text_len = ctx.payload.text.len() as u64;
     let unit = ScanUnit {
         unit_id: 0,
         field_context: "utility.mask".into(),
@@ -1890,8 +2413,13 @@ async fn handle_utility_mask(State(st): State<ProxyState>, req: Request) -> Resp
     let iso = format!("{}:{}", ctx.subject_id, sess_token);
     let det = match tokio::time::timeout(
         timeout,
-        st.pipeline
-            .detect_all(&iso, std::slice::from_ref(&unit), &policy, deadline),
+        st.pipeline.detect_all_with_budget(
+            &iso,
+            std::slice::from_ref(&unit),
+            &policy,
+            deadline,
+            Some(&mut ctx.req_permit),
+        ),
     )
     .await
     {
@@ -1908,13 +2436,15 @@ async fn handle_utility_mask(State(st): State<ProxyState>, req: Request) -> Resp
             );
         }
     };
-    if ctx.daily_quota.is_some() {
-        let billed = if det.opf_tokens > 0 {
+    if let Some((day, reserved)) = quota_res {
+        let actual = if det.opf_tokens > 0 {
             det.opf_tokens
         } else {
             (text_len / 4).max(1)
         };
-        charge_daily_quota(&st, &ctx.subject_id, billed).await;
+        if let Err(e) = reconcile_daily_quota(&st, &ctx.subject_id, day, reserved, actual).await {
+            return error_response(e, "utility_mask", None);
+        }
     }
     let req_id = Uuid::new_v4();
     let bundle = match st
@@ -1955,8 +2485,8 @@ async fn handle_utility_mask(State(st): State<ProxyState>, req: Request) -> Resp
 #[derive(Deserialize)]
 struct UnmaskReq {
     text: String,
-    #[serde(default = "default_util_session")]
-    session_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1969,7 +2499,10 @@ async fn handle_utility_unmask(State(st): State<ProxyState>, req: Request) -> Re
         Ok(c) => c,
         Err(e) => return error_response(e, "utility_unmask", None),
     };
-    let sess_token = match validate_external_session_token(&ctx.payload.session_id) {
+    let sess_token = match resolve_utility_session(
+        ctx.authenticated_session.as_deref(),
+        ctx.payload.session_id.as_deref(),
+    ) {
         Ok(s) => s,
         Err(e) => return error_response(e, "utility_unmask", None),
     };
@@ -2219,26 +2752,87 @@ fn canonicalize_downstream_path(path: &str) -> String {
     }
 }
 
+fn has_non_empty_request_body(headers: &HeaderMap, body: &Body) -> bool {
+    use axum::body::HttpBody;
+    if headers.contains_key(axum::http::header::TRANSFER_ENCODING) {
+        return true;
+    }
+    if let Some(cl) = headers.get(axum::http::header::CONTENT_LENGTH) {
+        match cl.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+            Some(0) => {}
+            _ => return true,
+        }
+    }
+    body.size_hint().lower() > 0
+}
+
 fn is_passthrough_path(
     method: &Method,
     paths: &[String],
     uri_path: &str,
     downstream_path: &str,
 ) -> bool {
-    // Inference / counting / Gemini RPC paths must never bypass via prefix wildcards like `/v1beta/models/*`.
-    if uri_path.contains(':')
+    // Only bodyless metadata reads (GET/HEAD) are eligible for passthrough.
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    // Reject path traversal and inference / counting / Gemini RPC paths.
+    if uri_path.contains("..")
+        || downstream_path.contains("..")
+        || uri_path.contains(':')
         || downstream_path.contains(':')
         || classify_http_protocol(method, downstream_path, None).is_some()
     {
         return false;
     }
-    paths.iter().any(|p| {
-        if let Some(prefix) = p.strip_suffix("/*") {
-            uri_path.starts_with(prefix) || downstream_path.starts_with(prefix)
+    paths.iter().any(|rule| {
+        let Some((allow_get, allow_head, rule_path)) = maskd_core::parse_passthrough_rule(rule)
+        else {
+            return false;
+        };
+        if (*method == Method::GET && !allow_get) || (*method == Method::HEAD && !allow_head) {
+            return false;
+        }
+        if let Some(prefix) = rule_path.strip_suffix("/*") {
+            uri_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || downstream_path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
         } else {
-            p == uri_path || p == downstream_path
+            rule_path == uri_path || rule_path == downstream_path
         }
     })
+}
+
+async fn read_bounded_upstream_response(
+    up_resp: reqwest::Response,
+    max_bytes: u64,
+    sem: &maskd_core::MemoryBudgetSemaphore,
+    deadline: Instant,
+) -> Result<(Bytes, maskd_core::MemoryPermit)> {
+    let mut permit = sem
+        .acquire_until(4096u64.min(max_bytes.max(1)), deadline)
+        .await?;
+    let mut stream = up_resp.bytes_stream();
+    let mut buf = BytesMut::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| MaskdError::UpstreamError(format!("upstream body read failed: {e}")))?;
+        let new_len = (buf.len() + chunk.len()) as u64;
+        if new_len > max_bytes {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "upstream response exceeds max_restored_response_bytes {max_bytes}"
+            )));
+        }
+        if new_len > permit.reserved_bytes() {
+            let need = new_len - permit.reserved_bytes();
+            permit.try_grow(need)?;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf.freeze(), permit))
 }
 
 fn join_upstream_url(base: &str, downstream_path: &str, query: &str) -> String {

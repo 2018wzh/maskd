@@ -261,18 +261,27 @@ async fn spawn_maskd_proxy(upstream: SocketAddr, selection: KeySelectionMode) ->
         postgres_url: None,
         postgres_max_pool_size: 4,
         sqlite_group_commit_ms: 0,
+        ..Default::default()
     };
 
     let store = MaskdStore::open(&cfg.store).await.unwrap();
     let kr = MasterKeyring::from_passphrase_or_hex(Uuid::new_v4(), "e2e-test-master-key");
     let barrier = DispatchBarrierPair::new_random([0x55u8; 32]);
-    let vault = Arc::new(VaultService::new(
-        store.clone(),
-        kr,
-        barrier.issuer(),
-        16 * 1024 * 1024,
-        cfg.privacy.placeholder.clone(),
-    ));
+    let vault = Arc::new(
+        VaultService::new(
+            store.clone(),
+            kr,
+            barrier.issuer(),
+            16 * 1024 * 1024,
+            cfg.privacy.placeholder.clone(),
+        )
+        .with_executable_restore_policy(
+            maskd_core::ExecutableRestorePolicy::AllowAll,
+            vec![],
+            true,
+            64,
+        ),
+    );
     let dict = Arc::new(DictionaryDetector::empty());
     let pipeline = Arc::new(DetectionPipeline::new(dict, None));
     let state = maskd_proxy::ProxyState::new(cfg, store, vault, pipeline, barrier.verifier()).unwrap();

@@ -44,6 +44,7 @@ async fn spawn_proxy_with(mut cfg: MaskdConfig) -> (SocketAddr, ProxyState) {
         postgres_url: None,
         postgres_max_pool_size: 4,
         sqlite_group_commit_ms: 0,
+        ..Default::default()
     };
     let store = MaskdStore::open(&cfg.store).await.unwrap();
     let kr = MasterKeyring::from_passphrase_or_hex(Uuid::new_v4(), "coding-agents-test-key");
@@ -56,7 +57,13 @@ async fn spawn_proxy_with(mut cfg: MaskdConfig) -> (SocketAddr, ProxyState) {
             16 * 1024 * 1024,
             cfg.privacy.placeholder.clone(),
         )
-        .with_max_restore_bytes(cfg.limits.max_restored_response_bytes),
+        .with_max_restore_bytes(cfg.limits.max_restored_response_bytes)
+        .with_executable_restore_policy(
+            maskd_core::ExecutableRestorePolicy::AllowAll,
+            vec![],
+            true,
+            64,
+        ),
     );
     let dict = Arc::new(DictionaryDetector::empty());
     let pipeline = Arc::new(DetectionPipeline::new(dict, None));

@@ -7,7 +7,7 @@ pub mod window;
 
 use half::f16;
 use maskd_core::{
-    CacheConfig, InferenceConfig, MaskdError, PolicyConfig, Result, ScanUnit, Span,
+    CacheConfig, InferenceConfig, MaskdError, MemoryPermit, PolicyConfig, Result, ScanUnit, Span,
 };
 use maskd_crypto::blake3_keyed;
 use maskd_detect_cn::CnPiiDetector;
@@ -268,6 +268,7 @@ impl AsyncDetectorBackend for OpfDetector {
                     let w_key = blake3_keyed(
                         &self.cache_key,
                         &[
+                            isolation_domain.as_bytes(),
                             self.model_rev.as_bytes(),
                             &[w.boundary_flags],
                             bytemuck::cast_slice(win_ids),
@@ -337,7 +338,11 @@ struct SyncRuleSuite {
 pub struct DetectionPipeline {
     rules: Arc<SyncRuleSuite>,
     opf: Option<Arc<dyn AsyncDetectorBackend>>,
+    max_decoded_bytes: usize,
+    max_detected_spans: usize,
 }
+
+const RULE_CACHE_MAX_SPANS_PER_UNIT: usize = 4096;
 
 #[derive(Debug, Clone, Default)]
 pub struct PipelineOutput {
@@ -364,6 +369,7 @@ impl DetectionPipeline {
                 ((v.len() * std::mem::size_of::<Span>()) + 64).min(u32::MAX as usize) as u32
             })
             .build();
+        let def_limits = maskd_core::LimitsConfig::default();
         Self {
             rules: Arc::new(SyncRuleSuite {
                 cn: CnPiiDetector::new(),
@@ -374,7 +380,15 @@ impl DetectionPipeline {
                 cache_key,
             }),
             opf,
+            max_decoded_bytes: def_limits.max_decoded_text_bytes,
+            max_detected_spans: def_limits.max_detected_spans,
         }
+    }
+
+    pub fn with_limits(mut self, max_decoded_bytes: usize, max_detected_spans: usize) -> Self {
+        self.max_decoded_bytes = max_decoded_bytes.max(1);
+        self.max_detected_spans = max_detected_spans.max(1);
+        self
     }
 
     pub fn dict(&self) -> &Arc<DictionaryDetector> {
@@ -405,8 +419,38 @@ impl DetectionPipeline {
         policy: &PolicyConfig,
         queue_deadline: Instant,
     ) -> Result<PipelineOutput> {
+        self.detect_all_with_budget(isolation_domain, units, policy, queue_deadline, None)
+            .await
+    }
+
+    /// Run detection while charging decoded-text, span, and cache allocations against an optional
+    /// request `MemoryPermit`, enforcing `max_decoded_bytes` and `max_detected_spans` before and
+    /// during deterministic detection.
+    pub async fn detect_all_with_budget(
+        &self,
+        isolation_domain: &str,
+        units: &[ScanUnit],
+        policy: &PolicyConfig,
+        queue_deadline: Instant,
+        mut req_permit: Option<&mut MemoryPermit>,
+    ) -> Result<PipelineOutput> {
         if units.is_empty() {
             return Ok(PipelineOutput::default());
+        }
+
+        // Enforce decoded-text byte budget BEFORE any detector (deterministic or OPF) runs.
+        let mut total_decoded_bytes = 0usize;
+        for u in units {
+            total_decoded_bytes = total_decoded_bytes.saturating_add(u.text.len());
+            if total_decoded_bytes > self.max_decoded_bytes {
+                return Err(MaskdError::PayloadTooLarge(format!(
+                    "decoded text bytes {total_decoded_bytes} exceed max_decoded_text_bytes {}",
+                    self.max_decoded_bytes
+                )));
+            }
+        }
+        if let Some(ref mut permit) = req_permit {
+            permit.try_grow(total_decoded_bytes as u64)?;
         }
 
         // Launch OPF async future concurrently with blocking sync rules if enabled!
@@ -424,6 +468,7 @@ impl DetectionPipeline {
         let unit_texts: Vec<Arc<str>> = units.iter().map(|u| Arc::clone(&u.text)).collect();
         let policy_owned = policy.clone();
         let dict_rev = self.rules.dict.revision();
+        let max_spans = self.max_detected_spans;
         let rules_fp_input = [
             policy_owned.enable_cn_rules as u8,
             policy_owned.enable_common_rules as u8,
@@ -433,16 +478,26 @@ impl DetectionPipeline {
         let mut fp_buf = Vec::with_capacity(12);
         fp_buf.extend_from_slice(&rules_fp_input);
         fp_buf.extend_from_slice(&dict_rev.to_le_bytes());
-        let rules_policy_fp = blake3_keyed(&rules_suite.cache_key, &[&fp_buf[..]]);
+        let rules_policy_fp = blake3_keyed(
+            &rules_suite.cache_key,
+            &[isolation_domain.as_bytes(), &fp_buf[..]],
+        );
 
-        let sync_handle = tokio::task::spawn_blocking(move || {
+        let sync_handle = tokio::task::spawn_blocking(move || -> Result<(Vec<Vec<Span>>, u64, usize)> {
             let mut spans_out: Vec<Vec<Span>> = vec![Vec::new(); unit_texts.len()];
             let mut misses: Vec<(usize, [u8; 32], Arc<str>)> = Vec::new();
             let mut rule_hits = 0u64;
+            let mut total_spans = 0usize;
 
             for (idx, txt) in unit_texts.iter().enumerate() {
                 let ukey = blake3_keyed(&rules_policy_fp, &[txt.as_bytes()]);
                 if let Some(cached) = rules_suite.rule_cache.get(&ukey) {
+                    total_spans = total_spans.saturating_add(cached.len());
+                    if total_spans > max_spans {
+                        return Err(MaskdError::PayloadTooLarge(format!(
+                            "detected span count exceeds max_detected_spans ({max_spans})"
+                        )));
+                    }
                     spans_out[idx] = cached.to_vec();
                     rule_hits += 1;
                 } else {
@@ -451,41 +506,57 @@ impl DetectionPipeline {
             }
 
             if !misses.is_empty() {
+                let remaining_budget = max_spans.saturating_sub(total_spans);
                 let total_miss_bytes: usize = misses.iter().map(|(_, _, t)| t.len()).sum();
-                let run_one = |suite: &SyncRuleSuite, txt: &str, pol: &PolicyConfig| -> Vec<Span> {
-                    let view = NormalizedView::new(txt);
-                    let mut acc = suite.secrets.detect(&view, pol);
-                    acc.extend(suite.cn.detect(&view, pol));
-                    acc.extend(suite.common.detect(&view, pol));
-                    acc.extend(suite.dict.detect(&view, pol));
-                    acc
-                };
+                let run_one =
+                    |suite: &SyncRuleSuite, txt: &str, pol: &PolicyConfig, cap: usize| -> Result<Vec<Span>> {
+                        let view = NormalizedView::new(txt);
+                        let mut acc = suite.secrets.detect_bounded(&view, pol, cap)?;
+                        let rem = cap.saturating_sub(acc.len());
+                        acc.extend(suite.cn.detect_bounded(&view, pol, rem)?);
+                        let rem = cap.saturating_sub(acc.len());
+                        acc.extend(suite.common.detect_bounded(&view, pol, rem)?);
+                        let rem = cap.saturating_sub(acc.len());
+                        acc.extend(suite.dict.detect_bounded(&view, pol, rem)?);
+                        Ok(acc)
+                    };
 
                 let computed: Vec<(usize, [u8; 32], Vec<Span>)> =
                     if misses.len() >= 2 && total_miss_bytes > 16_384 {
                         misses
                             .par_iter()
                             .map(|(idx, ukey, txt)| {
-                                (*idx, *ukey, run_one(&rules_suite, txt, &policy_owned))
+                                Ok((*idx, *ukey, run_one(&rules_suite, txt, &policy_owned, remaining_budget)?))
                             })
-                            .collect()
+                            .collect::<Result<Vec<_>>>()?
                     } else {
-                        misses
-                            .iter()
-                            .map(|(idx, ukey, txt)| {
-                                (*idx, *ukey, run_one(&rules_suite, txt, &policy_owned))
-                            })
-                            .collect()
+                        let mut seq_rem = remaining_budget;
+                        let mut res = Vec::with_capacity(misses.len());
+                        for (idx, ukey, txt) in &misses {
+                            let sp = run_one(&rules_suite, txt, &policy_owned, seq_rem)?;
+                            seq_rem = seq_rem.saturating_sub(sp.len());
+                            res.push((*idx, *ukey, sp));
+                        }
+                        res
                     };
 
                 for (idx, ukey, spans) in computed {
-                    let cached_arc: Arc<[Span]> = Arc::from(spans.clone());
-                    rules_suite.rule_cache.insert(ukey, cached_arc);
+                    total_spans = total_spans.saturating_add(spans.len());
+                    if total_spans > max_spans {
+                        return Err(MaskdError::PayloadTooLarge(format!(
+                            "detected span count exceeds max_detected_spans ({max_spans})"
+                        )));
+                    }
+                    // Avoid cloning oversized span vectors into the shared rule cache.
+                    if spans.len() <= RULE_CACHE_MAX_SPANS_PER_UNIT {
+                        let cached_arc: Arc<[Span]> = Arc::from(spans.as_slice());
+                        rules_suite.rule_cache.insert(ukey, cached_arc);
+                    }
                     spans_out[idx] = spans;
                 }
             }
 
-            (spans_out, rule_hits)
+            Ok((spans_out, rule_hits, total_spans))
         });
 
         let (sync_res, opf_res) = tokio::join!(sync_handle, async {
@@ -495,12 +566,19 @@ impl DetectionPipeline {
             }
         });
 
-        let (mut sync_spans, rule_cache_hits) =
-            sync_res.map_err(|e| MaskdError::Internal(format!("sync detector task failed: {e}")))?;
+        let (mut sync_spans, rule_cache_hits, mut total_spans) =
+            sync_res.map_err(|e| MaskdError::Internal(format!("sync detector task failed: {e}")))??;
 
         let (opf_tokens, forward_tokens, opf_cache_hits) = if let Some(res) = opf_res {
             let opf_out = res?;
             for (acc, extra) in sync_spans.iter_mut().zip(opf_out.spans_per_unit) {
+                total_spans = total_spans.saturating_add(extra.len());
+                if total_spans > self.max_detected_spans {
+                    return Err(MaskdError::PayloadTooLarge(format!(
+                        "detected span count exceeds max_detected_spans ({})",
+                        self.max_detected_spans
+                    )));
+                }
                 acc.extend(extra);
             }
             (
@@ -512,9 +590,14 @@ impl DetectionPipeline {
             (0, 0, 0)
         };
 
+        // Charge emitted span allocations to the request memory permit before sorting/merging.
+        if let Some(permit) = req_permit {
+            let span_bytes = (total_spans.saturating_mul(std::mem::size_of::<Span>())) as u64;
+            permit.try_grow(span_bytes)?;
+        }
+
         // Deterministic span merging & allowlist filtering per unit (offloaded for large payloads)
-        let total_bytes: usize = units.iter().map(|u| u.text.len()).sum();
-        let merged: Vec<Vec<Span>> = if total_bytes > 32_768 {
+        let merged: Vec<Vec<Span>> = if total_decoded_bytes > 32_768 {
             let texts: Vec<Arc<str>> = units.iter().map(|u| Arc::clone(&u.text)).collect();
             let pol = policy.clone();
             tokio::task::spawn_blocking(move || {
@@ -625,5 +708,45 @@ mod tests {
         assert!(!out.spans_per_unit[0].is_empty());
         sleeper.await.unwrap();
         assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deterministic_detectors_enforce_decoded_bytes_and_span_limits() {
+        let dict = Arc::new(DictionaryDetector::empty());
+        let pipeline = DetectionPipeline::new(dict, None).with_limits(1024, 5);
+        let pol = PolicyConfig {
+            enable_opf: false,
+            ..Default::default()
+        };
+        let dl = Instant::now() + std::time::Duration::from_secs(5);
+
+        // 1. Exceeds max_decoded_text_bytes even with OPF disabled
+        let oversized = vec![ScanUnit {
+            unit_id: 0,
+            field_context: "/messages/0/content".into(),
+            text: Arc::from("a".repeat(2048)),
+        }];
+        let err1 = pipeline.detect_all("tenant-a", &oversized, &pol, dl).await.unwrap_err();
+        assert_eq!(err1.http_status_u16(), 413);
+
+        // 2. Exceeds max_detected_spans via deterministic detector
+        let many_matches = vec![ScanUnit {
+            unit_id: 0,
+            field_context: "/messages/0/content".into(),
+            text: Arc::from("13800138000 ".repeat(10)),
+        }];
+        let err2 = pipeline.detect_all("tenant-a", &many_matches, &pol, dl).await.unwrap_err();
+        assert_eq!(err2.http_status_u16(), 413);
+
+        // 3. Tenant isolation in rule_cache
+        let units = vec![ScanUnit {
+            unit_id: 0,
+            field_context: "/messages/0/content".into(),
+            text: Arc::from("phone 13800138000"),
+        }];
+        let o_a = pipeline.detect_all("tenant-a", &units, &pol, dl).await.unwrap();
+        assert_eq!(o_a.cache_hits, 0);
+        let o_b = pipeline.detect_all("tenant-b", &units, &pol, dl).await.unwrap();
+        assert_eq!(o_b.cache_hits, 0, "tenant-b must not reuse tenant-a rule_cache entry");
     }
 }

@@ -20,6 +20,7 @@ async fn postgres_unnest_concurrent_convergence_and_revocation() {
             postgres_url: Some(pg_url),
             postgres_max_pool_size: 16,
             sqlite_group_commit_ms: 0,
+            ..Default::default()
         })
         .await
         .expect("connect postgres"),
@@ -88,6 +89,7 @@ async fn postgres_unnest_concurrent_convergence_and_revocation() {
                         ciphertext: ct,
                     }],
                     authorized_existing_entry_ids: vec![],
+                    renew_idle_ttl_secs: 3600,
                 })
                 .await
                 .unwrap();
@@ -121,6 +123,7 @@ async fn postgres_unnest_concurrent_convergence_and_revocation() {
             coverage_status: CoverageStatus::Checked.as_str().into(),
             new_entries: vec![],
             authorized_existing_entry_ids: vec![],
+            renew_idle_ttl_secs: 3600,
         })
         .await;
     assert!(err.is_err());

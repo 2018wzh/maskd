@@ -6,34 +6,35 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   WASM_BINDGEN_VERSION: "0.2.130"
-  DIOXUS_CLI_VERSION: "v0.7.10"
+  DIOXUS_CLI_VERSION: "0.7.10"
 
 jobs:
   build-admin-ui:
     name: Build Embedded Admin UI (wasm32)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      - name: Configure Rust toolchain (stable + wasm32)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
         with:
           workspaces: crates/maskd-admin-ui
-      - name: Install prebuilt wasm-bindgen CLI
+      - name: Install locked wasm-bindgen CLI from crates.io
         run: |
-          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/wbg.tar.gz
-          tar -xzf /tmp/wbg.tar.gz -C /tmp
-          chmod +x "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
-          echo "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+          cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
       - name: Build Admin UI WASM bundle
         run: ./scripts/build-ui.sh
       - name: Upload Admin UI dist bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: admin-ui-dist
           path: crates/maskd-admin-api/dist
@@ -64,12 +65,18 @@ jobs:
             build_worker: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure Rust toolchain (stable)
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
 
       - name: Download Admin UI dist bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: admin-ui-dist
           path: crates/maskd-admin-api/dist
@@ -85,7 +92,7 @@ jobs:
       - name: Build release maskd binary
         env:
           RUSTFLAGS: ""
-        run: cargo build --release --bin maskd
+        run: cargo build --release --locked --bin maskd
 
       - name: Build portable C++ opf-worker
         if: matrix.build_worker
@@ -121,7 +128,7 @@ jobs:
           Compress-Archive -Path $pkgDir -DestinationPath "$pkgDir.zip"
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: release-${{ matrix.target_name }}
           path: |
@@ -137,18 +144,21 @@ jobs:
         include:
           - target_name: linux-x86_64
             os: ubuntu-latest
-            dx_asset: dx-x86_64-unknown-linux-gnu.tar.gz
           - target_name: macos-aarch64
             os: macos-latest
-            dx_asset: dx-aarch64-apple-darwin.tar.gz
           - target_name: windows-x86_64
             os: windows-latest
-            dx_asset: dx-x86_64-pc-windows-msvc.zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure Rust toolchain (stable)
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
         with:
           workspaces: crates/maskd-admin-ui
 
@@ -158,32 +168,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config patchelf
 
-      - name: Install prebuilt Dioxus CLI (Unix)
-        if: runner.os != 'Windows'
+      - name: Install locked Dioxus CLI from crates.io
         shell: bash
         run: |
-          set -euo pipefail
-          DX_DIR="$RUNNER_TEMP/dx-extract"
-          mkdir -p "$HOME/.local/bin" "$DX_DIR"
-          curl -fsSL "https://github.com/DioxusLabs/dioxus/releases/download/${DIOXUS_CLI_VERSION}/${{ matrix.dx_asset }}" -o "$RUNNER_TEMP/dx.tar.gz"
-          tar -xzf "$RUNNER_TEMP/dx.tar.gz" -C "$DX_DIR"
-          DX_BIN="$(find "$DX_DIR" -type f -name dx | head -n 1)"
-          test -n "$DX_BIN"
-          install -m 755 "$DX_BIN" "$HOME/.local/bin/dx"
-          "$HOME/.local/bin/dx" --version
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Install prebuilt Dioxus CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dxDir = Join-Path $env:RUNNER_TEMP "dx"
-          New-Item -ItemType Directory -Force -Path $dxDir | Out-Null
-          $zip = Join-Path $dxDir "dx.zip"
-          Invoke-WebRequest -Uri "https://github.com/DioxusLabs/dioxus/releases/download/$env:DIOXUS_CLI_VERSION/${{ matrix.dx_asset }}" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dxDir -Force
-          $dxExe = (Get-ChildItem -Path $dxDir -Recurse -Filter "dx.exe" | Select-Object -First 1)
-          Add-Content -Path $env:GITHUB_PATH -Value $dxExe.DirectoryName
+          cargo install --locked dioxus-cli --version "${DIOXUS_CLI_VERSION}"
+          dx --version
 
       - name: Bundle native desktop installer (Linux)
         if: runner.os == 'Linux'
@@ -217,7 +206,7 @@ jobs:
           Get-ChildItem $outDir
 
       - name: Upload desktop installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: desktop-${{ matrix.target_name }}
           path: desktop-out/*
@@ -227,9 +216,11 @@ jobs:
     name: Publish Multi-Platform GitHub Release
     needs: [build-release, build-desktop]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all release archives and desktop installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           merge-multiple: true
           path: dist
@@ -245,7 +236,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@c062e08bd532515e7ef928ece075b4640dbbefbc # v2.2.1
         with:
           generate_release_notes: true
           files: |

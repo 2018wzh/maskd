@@ -6,8 +6,10 @@ use crate::splicer::{scan_json_document, JsonScanLimits};
 use crate::sse::{format_sse_item, IncrementalSseParser, SseItem};
 use crate::{DirectSpanTarget, ExtractedRequest, RewritePlan, SignedThinkingTarget};
 use bytes::Bytes;
-use maskd_core::{CoverageReport, CoverageStatus, Result, ScanUnit, ToolArgsRestoreMode};
-use maskd_vault::{sha256_bytes, AuthorizedRestoreMap, RestoreChannelMode, StreamRestorer};
+use maskd_core::{CoverageReport, CoverageStatus, MaskdError, Result, ScanUnit, ToolArgsRestoreMode};
+use maskd_vault::{
+    sha256_bytes, AuthorizedRestoreMap, RestoreCapability, RestoreChannelMode, StreamRestorer,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -28,7 +30,6 @@ impl AnthropicChatAdapter {
         let mut signed_thinking_replays = Vec::new();
         let mut coverage = CoverageReport::default();
         let mut has_media = false;
-        let mut has_foreign_thinking = false;
         let mut has_redacted_thinking = false;
         let mut has_ext_ref = false;
         let mut metadata_user_id = None;
@@ -39,38 +40,46 @@ impl AnthropicChatAdapter {
         // Locate signed thinking blocks via typed JSON pass only when `"signature"` key appears
         if raw_str.contains("\"signature\"")
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
-                && let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
-                    for msg in msgs {
-                        if let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) {
-                            for blk in blocks {
-                                if blk.get("type").and_then(|t| t.as_str()) == Some("thinking")
-                                    && let Some(sig) = blk.get("signature").and_then(|s| s.as_str()) {
-                                        let fp = canonical_thinking_fingerprint(blk);
-                                        if let Some((bs, be)) = find_signed_block_byte_range(raw_str, sig) {
-                                            signed_thinking_replays.push(SignedThinkingTarget {
-                                                block_start: bs,
-                                                block_end: be,
-                                                signature: sig.to_string(),
-                                                client_fingerprint: fp,
-                                            });
-                                        } else {
-                                            has_foreign_thinking = true;
-                                            coverage.opaque_bytes += blk.to_string().len() as u64;
-                                        }
-                                    }
-                            }
+            && let Some(msgs) = val.get("messages").and_then(|m| m.as_array())
+        {
+            for msg in msgs {
+                if let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) {
+                    for blk in blocks {
+                        if blk.get("type").and_then(|t| t.as_str()) == Some("thinking")
+                            && let Some(sig) = blk.get("signature").and_then(|s| s.as_str())
+                        {
+                            let fp = canonical_thinking_fingerprint(blk);
+                            let Some((bs, be)) = find_signed_block_byte_range(raw_str, sig) else {
+                                return Err(MaskdError::RewriteConflict(
+                                    "unable to locate signed thinking block byte range; failing closed".into(),
+                                ));
+                            };
+                            signed_thinking_replays.push(SignedThinkingTarget {
+                                block_start: bs,
+                                block_end: be,
+                                signature: sig.to_string(),
+                                client_fingerprint: fp,
+                            });
                         }
                     }
                 }
+            }
+        }
 
-        // Track document/image `source.type` & `source.media_type` so plain-text `source.data` IS scanned
+        // Track document/image `source.type`, `source.media_type`, and content-block `type`
+        // so ONLY schema-valid `redacted_thinking` blocks skip `/data`, never `tool_use.input.data`.
         let mut source_types: HashMap<String, String> = HashMap::new();
         let mut media_types: HashMap<String, String> = HashMap::new();
+        let mut content_block_types: HashMap<String, String> = HashMap::new();
         for loc in &doc.strings {
             if let Some(prefix) = loc.pointer.strip_suffix("/source/type") {
                 source_types.insert(prefix.to_string(), loc.decoded.to_string());
             } else if let Some(prefix) = loc.pointer.strip_suffix("/source/media_type") {
                 media_types.insert(prefix.to_string(), loc.decoded.to_string());
+            } else if let Some(block_prefix) = loc.pointer.strip_suffix("/type")
+                && is_message_content_block_pointer(block_prefix)
+            {
+                content_block_types.insert(block_prefix.to_string(), loc.decoded.to_string());
             }
         }
 
@@ -98,12 +107,19 @@ impl AnthropicChatAdapter {
                 coverage.external_reference_count += 1;
                 continue;
             }
-            if p.starts_with("/messages/") && p.ends_with("/data") && !p.ends_with("/source/data") {
+            // Exclude `data` ONLY when it is the direct `data` field of a schema-valid
+            // `redacted_thinking` content block (`/messages/<i>/content/<j>/data`),
+            // NEVER inside `tool_use.input` or arbitrary message sub-objects!
+            if let Some(block_prefix) = p.strip_suffix("/data")
+                && is_message_content_block_pointer(block_prefix)
+                && content_block_types.get(block_prefix).map(String::as_str)
+                    == Some("redacted_thinking")
+            {
                 has_redacted_thinking = true;
                 coverage.opaque_bytes += loc.decoded.len() as u64;
                 continue;
             }
-            // Skip strings inside a signed thinking block (handled as whole-object replay)
+            // Skip strings inside a signed thinking block (validated & swapped fail-closed via vault)
             if signed_thinking_replays
                 .iter()
                 .any(|t| loc.quote_start >= t.block_start && loc.quote_end <= t.block_end)
@@ -158,14 +174,9 @@ impl AnthropicChatAdapter {
             });
         }
 
-        coverage.status = Some(if has_media || has_foreign_thinking || has_redacted_thinking || has_ext_ref {
+        coverage.status = Some(if has_media || has_redacted_thinking || has_ext_ref {
             if has_media {
                 coverage.coverage_reasons.push("media_passthrough".into());
-            }
-            if has_foreign_thinking {
-                coverage
-                    .coverage_reasons
-                    .push("foreign_signed_thinking_passthrough".into());
             }
             if has_redacted_thinking {
                 coverage
@@ -221,7 +232,7 @@ impl AnthropicChatAdapter {
                     }
                     "tool_use" => {
                         if let Some(inp) = blk.get_mut("input") {
-                            map.restore_json_value(inp)?;
+                            map.restore_json_value_with_cap(inp, RestoreCapability::ExecutableTool)?;
                         }
                     }
                     "thinking" => {
@@ -252,19 +263,65 @@ impl AnthropicChatAdapter {
     }
 }
 
+/// Returns true iff `ptr` has exact shape `/messages/<digits>/content/<digits>`.
+fn is_message_content_block_pointer(ptr: &str) -> bool {
+    let mut parts = ptr.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some("messages"), Some(mi), Some("content"), Some(bi), None)
+            if !mi.is_empty()
+                && mi.bytes().all(|b| b.is_ascii_digit())
+                && !bi.is_empty()
+                && bi.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
 /// Canonical typed fingerprint for a signed Anthropic `thinking` block:
-/// tolerates object key reordering & equivalent JSON escaping while preserving exact strings & signature.
+/// tolerates object key reordering & equivalent JSON escaping while locking EVERY key/value
+/// (so extra smuggled properties always invalidate the fingerprint).
 pub fn canonical_thinking_fingerprint(blk: &serde_json::Value) -> [u8; 32] {
-    let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let thinking = blk.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
-    let signature = blk.get("signature").and_then(|v| v.as_str()).unwrap_or("");
-    let mut buf = Vec::with_capacity(btype.len() + thinking.len() + signature.len() + 16);
-    buf.extend_from_slice(btype.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(thinking.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(signature.as_bytes());
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"anthropic_thinking_v2\0");
+    encode_canonical_json(blk, &mut buf);
     sha256_bytes(&buf)
+}
+
+pub(crate) fn encode_canonical_json(val: &serde_json::Value, out: &mut Vec<u8>) {
+    match val {
+        serde_json::Value::Null => out.push(b'N'),
+        serde_json::Value::Bool(b) => out.push(if *b { b'T' } else { b'F' }),
+        serde_json::Value::Number(n) => {
+            out.push(b'#');
+            let s = n.to_string();
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        serde_json::Value::String(s) => {
+            out.push(b'S');
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            out.push(b'[');
+            out.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                encode_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+            for k in keys {
+                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                encode_canonical_json(&map[k], out);
+            }
+            out.push(b'}');
+        }
+    }
 }
 
 fn find_signed_block_byte_range(raw: &str, sig: &str) -> Option<(usize, usize)> {
@@ -317,11 +374,16 @@ fn find_signed_block_byte_range(raw: &str, sig: &str) -> Option<(usize, usize)> 
     None
 }
 
-/// Per-content-block Anthropic SSE restorer (collects signed thinking blocks for persistence).
+/// Per-content-block Anthropic SSE restorer (collects signed thinking blocks for persistence
+/// and buffers signature-bearing frames until `content_block_stop` so signatures are committed
+/// BEFORE becoming visible to the client).
 pub struct AnthropicSseRestorer {
     parser: IncrementalSseParser,
     map: AuthorizedRestoreMap,
     tool_mode: ToolArgsRestoreMode,
+    max_channels: usize,
+    max_buffer_bytes: usize,
+    buffered_bytes: usize,
     text_restorers: HashMap<usize, StreamRestorer>,
     json_restorers: HashMap<usize, StreamRestorer>,
     json_buffers: HashMap<usize, String>,
@@ -329,15 +391,28 @@ pub struct AnthropicSseRestorer {
     thinking_restored_acc: HashMap<usize, String>,
     thinking_sig_acc: HashMap<usize, String>,
     thinking_restorers: HashMap<usize, StreamRestorer>,
+    pending_sig_frames: HashMap<usize, Vec<Vec<u8>>>,
     pub completed_replays: Vec<SignedThinkingReplay>,
 }
 
 impl AnthropicSseRestorer {
     pub fn new(map: AuthorizedRestoreMap, tool_mode: ToolArgsRestoreMode) -> Self {
+        Self::with_limits(map, tool_mode, 16 * 1024 * 1024, 256)
+    }
+
+    pub fn with_limits(
+        map: AuthorizedRestoreMap,
+        tool_mode: ToolArgsRestoreMode,
+        max_event_bytes: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
-            parser: IncrementalSseParser::new(),
+            parser: IncrementalSseParser::with_max_bytes(max_event_bytes),
             map,
             tool_mode,
+            max_channels: max_channels.max(1),
+            max_buffer_bytes: max_event_bytes.max(1024),
+            buffered_bytes: 0,
             text_restorers: HashMap::new(),
             json_restorers: HashMap::new(),
             json_buffers: HashMap::new(),
@@ -345,18 +420,52 @@ impl AnthropicSseRestorer {
             thinking_restored_acc: HashMap::new(),
             thinking_sig_acc: HashMap::new(),
             thinking_restorers: HashMap::new(),
+            pending_sig_frames: HashMap::new(),
             completed_replays: Vec::new(),
         }
     }
 
+    pub fn buffered_bytes(&self) -> usize {
+        self.parser.buffered_bytes().saturating_add(self.buffered_bytes)
+    }
+
+    fn ensure_channel_cap(&self, current_len: usize, has_key: bool) -> Result<()> {
+        if !has_key && current_len >= self.max_channels {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "Anthropic SSE active channels exceeded max_stream_channels ({})",
+                self.max_channels
+            )));
+        }
+        Ok(())
+    }
+
+    fn add_buffered_bytes(&mut self, add: usize) -> Result<()> {
+        let next = self.buffered_bytes.saturating_add(add);
+        if next > self.max_buffer_bytes {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "Anthropic SSE buffered state exceeded limit ({})",
+                self.max_buffer_bytes
+            )));
+        }
+        self.buffered_bytes = next;
+        Ok(())
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
-        let items = self.parser.push(chunk);
+        let items = self.parser.push(chunk)?;
         self.process_items(items)
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        let items = self.parser.finish();
-        self.process_items(items)
+        let items = self.parser.finish()?;
+        let mut out = self.process_items(items)?;
+        for (_, frames) in self.pending_sig_frames.drain() {
+            for f in frames {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(f.len());
+                out.extend_from_slice(&f);
+            }
+        }
+        Ok(out)
     }
 
     fn process_items(&mut self, items: Vec<SseItem>) -> Result<Vec<u8>> {
@@ -382,39 +491,58 @@ impl AnthropicSseRestorer {
 
                     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let mut defer_signature_event = false;
 
                     match ev_type {
                         "content_block_start" => {
                             if let Some(cb) = val.get_mut("content_block") {
                                 match cb.get("type").and_then(|t| t.as_str()) {
                                     Some("text") => {
+                                        self.ensure_channel_cap(
+                                            self.text_restorers.len(),
+                                            self.text_restorers.contains_key(&idx),
+                                        )?;
                                         let mut restorer = StreamRestorer::new(
                                             self.map.clone(),
                                             RestoreChannelMode::PlainText,
                                         );
                                         if let Some(init_txt) = cb.get("text").and_then(|v| v.as_str())
-                                            && !init_txt.is_empty() {
-                                                let b = restorer.push_bytes(init_txt.as_bytes())?;
-                                                cb["text"] = serde_json::Value::String(
-                                                    String::from_utf8_lossy(&b).into_owned(),
-                                                );
-                                            }
+                                            && !init_txt.is_empty()
+                                        {
+                                            let b = restorer.push_bytes(init_txt.as_bytes())?;
+                                            cb["text"] = serde_json::Value::String(
+                                                String::from_utf8_lossy(&b).into_owned(),
+                                            );
+                                        }
                                         self.text_restorers.insert(idx, restorer);
                                     }
                                     Some("tool_use") => {
                                         if self.tool_mode == ToolArgsRestoreMode::StreamingEscape {
+                                            self.ensure_channel_cap(
+                                                self.json_restorers.len(),
+                                                self.json_restorers.contains_key(&idx),
+                                            )?;
                                             self.json_restorers.insert(
                                                 idx,
-                                                StreamRestorer::new(
+                                                StreamRestorer::new_with_capability(
                                                     self.map.clone(),
                                                     RestoreChannelMode::JsonStringContent,
+                                                    RestoreCapability::ExecutableTool,
                                                 ),
                                             );
                                         } else {
+                                            self.ensure_channel_cap(
+                                                self.json_buffers.len(),
+                                                self.json_buffers.contains_key(&idx),
+                                            )?;
                                             self.json_buffers.insert(idx, String::new());
                                         }
                                     }
                                     Some("thinking") => {
+                                        self.ensure_channel_cap(
+                                            self.thinking_restorers.len(),
+                                            self.thinking_restorers.contains_key(&idx),
+                                        )?;
                                         self.thinking_raw_acc.insert(idx, String::new());
                                         self.thinking_restored_acc.insert(idx, String::new());
                                         self.thinking_sig_acc.insert(idx, String::new());
@@ -435,6 +563,10 @@ impl AnthropicSseRestorer {
                                 match delta.get("type").and_then(|t| t.as_str()) {
                                     Some("text_delta") => {
                                         if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                                            self.ensure_channel_cap(
+                                                self.text_restorers.len(),
+                                                self.text_restorers.contains_key(&idx),
+                                            )?;
                                             let r = self.text_restorers.entry(idx).or_insert_with(|| {
                                                 StreamRestorer::new(
                                                     self.map.clone(),
@@ -451,10 +583,15 @@ impl AnthropicSseRestorer {
                                         if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
                                             match self.tool_mode {
                                                 ToolArgsRestoreMode::StreamingEscape => {
+                                                    self.ensure_channel_cap(
+                                                        self.json_restorers.len(),
+                                                        self.json_restorers.contains_key(&idx),
+                                                    )?;
                                                     let r = self.json_restorers.entry(idx).or_insert_with(|| {
-                                                        StreamRestorer::new(
+                                                        StreamRestorer::new_with_capability(
                                                             self.map.clone(),
                                                             RestoreChannelMode::JsonStringContent,
+                                                            RestoreCapability::ExecutableTool,
                                                         )
                                                     });
                                                     let b = r.push_bytes(pj.as_bytes())?;
@@ -463,6 +600,11 @@ impl AnthropicSseRestorer {
                                                     );
                                                 }
                                                 ToolArgsRestoreMode::BufferedValidate => {
+                                                    self.ensure_channel_cap(
+                                                        self.json_buffers.len(),
+                                                        self.json_buffers.contains_key(&idx),
+                                                    )?;
+                                                    self.add_buffered_bytes(pj.len())?;
                                                     self.json_buffers
                                                         .entry(idx)
                                                         .or_default()
@@ -475,6 +617,11 @@ impl AnthropicSseRestorer {
                                     }
                                     Some("thinking_delta") => {
                                         if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                            self.ensure_channel_cap(
+                                                self.thinking_restorers.len(),
+                                                self.thinking_restorers.contains_key(&idx),
+                                            )?;
+                                            self.add_buffered_bytes(t.len())?;
                                             self.thinking_raw_acc
                                                 .entry(idx)
                                                 .or_default()
@@ -491,6 +638,7 @@ impl AnthropicSseRestorer {
                                             let b = r.push_bytes(t.as_bytes())?;
                                             let restored_chunk =
                                                 String::from_utf8_lossy(&b).into_owned();
+                                            self.add_buffered_bytes(restored_chunk.len())?;
                                             self.thinking_restored_acc
                                                 .entry(idx)
                                                 .or_default()
@@ -501,10 +649,14 @@ impl AnthropicSseRestorer {
                                     }
                                     Some("signature_delta") => {
                                         if let Some(s) = delta.get("signature").and_then(|v| v.as_str()) {
+                                            self.add_buffered_bytes(s.len())?;
                                             self.thinking_sig_acc
                                                 .entry(idx)
                                                 .or_default()
                                                 .push_str(s);
+                                            // Defer emitting signature_delta frames until `content_block_stop`
+                                            // commits the completed signed block to the vault!
+                                            defer_signature_event = true;
                                         }
                                     }
                                     _ => {}
@@ -551,11 +703,15 @@ impl AnthropicSseRestorer {
                                 }
                             }
                             if let Some(buf) = self.json_buffers.remove(&idx) {
+                                self.buffered_bytes = self.buffered_bytes.saturating_sub(buf.len());
                                 let mut parsed: serde_json::Value = match serde_json::from_str(&buf) {
                                     Ok(v) => v,
                                     Err(_) => serde_json::Value::String(buf),
                                 };
-                                self.map.restore_json_value(&mut parsed)?;
+                                self.map.restore_json_value_with_cap(
+                                    &mut parsed,
+                                    RestoreCapability::ExecutableTool,
+                                )?;
                                 let flush = serde_json::json!({
                                     "type": "content_block_delta",
                                     "index": idx,
@@ -597,6 +753,9 @@ impl AnthropicSseRestorer {
                                 let raw_t = self.thinking_raw_acc.remove(&idx).unwrap_or_default();
                                 let res_t = self.thinking_restored_acc.remove(&idx).unwrap_or_default();
                                 let sig = self.thinking_sig_acc.remove(&idx).unwrap_or_default();
+                                self.buffered_bytes = self
+                                    .buffered_bytes
+                                    .saturating_sub(raw_t.len() + res_t.len() + sig.len());
                                 if !sig.is_empty() {
                                     let up_blk = serde_json::json!({
                                         "type": "thinking",
@@ -616,17 +775,31 @@ impl AnthropicSseRestorer {
                                         client_fingerprint: fp,
                                     });
                                 }
+                                // Release buffered signature_delta frames now that the completed replay
+                                // is ready to be committed before `out` is transmitted to the client.
+                                if let Some(frames) = self.pending_sig_frames.remove(&idx) {
+                                    for f in frames {
+                                        self.buffered_bytes = self.buffered_bytes.saturating_sub(f.len());
+                                        out.extend_from_slice(&f);
+                                    }
+                                }
                             }
                         }
                         _ => {}
                     }
 
-                    out.extend_from_slice(&format_sse_item(&SseItem::Event {
+                    let encoded = format_sse_item(&SseItem::Event {
                         event,
                         data: val.to_string(),
                         id,
                         retry,
-                    }));
+                    });
+                    if defer_signature_event {
+                        self.add_buffered_bytes(encoded.len())?;
+                        self.pending_sig_frames.entry(idx).or_default().push(encoded);
+                    } else {
+                        out.extend_from_slice(&encoded);
+                    }
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 use arc_swap::ArcSwap;
 use daachorse::{DoubleArrayAhoCorasick, DoubleArrayAhoCorasickBuilder, MatchKind};
-use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, PolicyConfig, Span};
+use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, MaskdError, PolicyConfig, Result, Span};
 use maskd_detect_core::{NormalizedView, SyncDetector};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -112,12 +112,21 @@ impl SyncDetector for DictionaryDetector {
     }
 
     fn detect(&self, view: &NormalizedView<'_>, policy: &PolicyConfig) -> Vec<Span> {
+        self.detect_bounded(view, policy, usize::MAX).unwrap_or_default()
+    }
+
+    fn detect_bounded(
+        &self,
+        view: &NormalizedView<'_>,
+        policy: &PolicyConfig,
+        max_spans: usize,
+    ) -> Result<Vec<Span>> {
         if !policy.enable_dict {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let guard = self.compiled.load();
         let Some(ac) = &guard.automaton else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
         let s = view.as_str();
@@ -134,6 +143,11 @@ impl SyncDetector for DictionaryDetector {
                 }
             }
             if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                if out.len() >= max_spans {
+                    return Err(MaskdError::PayloadTooLarge(format!(
+                        "dictionary detector exceeded max_detected_spans ({max_spans})"
+                    )));
+                }
                 out.push(Span {
                     start: rs,
                     end: re_end,
@@ -144,7 +158,7 @@ impl SyncDetector for DictionaryDetector {
                 });
             }
         }
-        out
+        Ok(out)
     }
 }
 

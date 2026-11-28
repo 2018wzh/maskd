@@ -10,8 +10,49 @@ use crate::{apply_rewrite_plan, ExtractedRequest};
 use bytes::Bytes;
 use maskd_core::{MaskdError, Result, ToolArgsRestoreMode};
 use maskd_vault::{AuthorizedRestoreMap, RestoreChannelMode};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WsPingPongControl {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WsCancelControl {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_id: Option<String>,
+}
+
+fn validate_ws_identifier(val: &str, field: &'static str) -> Result<()> {
+    if val.is_empty()
+        || val.len() > 128
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(MaskdError::BadRequest {
+            code: "maskd_invalid_ws_control_event",
+            message: format!("invalid identifier in WS control field '{field}'"),
+            field_location: Some(format!("/{field}")),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub enum WsClientEvent {
@@ -46,6 +87,8 @@ struct PendingSteer {
 /// Manages per-connection multiplexing, active response restore maps, and steering state.
 pub struct ResponsesWsMux {
     tool_mode: ToolArgsRestoreMode,
+    max_event_bytes: usize,
+    max_channels: usize,
     /// Active restorers keyed by `stream_id` (or `response_id`)
     stream_restorers: HashMap<String, OpenAiResponsesSseRestorer>,
     stream_entries: HashMap<String, (AuthorizedRestoreMap, Vec<Uuid>)>,
@@ -60,8 +103,18 @@ pub type WsUpstreamProcessResult = (String, Option<(String, Option<String>)>);
 
 impl ResponsesWsMux {
     pub fn new(tool_mode: ToolArgsRestoreMode) -> Self {
+        Self::with_limits(tool_mode, 1024 * 1024, 256)
+    }
+
+    pub fn with_limits(
+        tool_mode: ToolArgsRestoreMode,
+        max_event_bytes: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
             tool_mode,
+            max_event_bytes: max_event_bytes.max(1024),
+            max_channels: max_channels.max(1),
             stream_restorers: HashMap::new(),
             stream_entries: HashMap::new(),
             response_to_stream: HashMap::new(),
@@ -71,7 +124,8 @@ impl ResponsesWsMux {
     }
 
     /// Classify and extract a client->upstream WebSocket JSON text frame.
-    /// Rejects unknown payload-bearing event types (fail-closed, never blind-tunnel).
+    /// Rejects unknown payload-bearing event types and strips/rejects unknown fields
+    /// on control events (fail-closed, never blind-tunnel).
     pub fn parse_client_frame(raw_text: &str, limits: &JsonScanLimits) -> Result<WsClientEvent> {
         let val: serde_json::Value = serde_json::from_str(raw_text).map_err(|e| MaskdError::BadRequest {
             code: "maskd_invalid_json",
@@ -95,6 +149,7 @@ impl ResponsesWsMux {
                     .and_then(|v| v.as_str())
                     .unwrap_or("default")
                     .to_string();
+                validate_ws_identifier(&stream_id, "stream_id")?;
                 let extracted = OpenAiResponsesAdapter::extract(&raw_bytes, limits)?;
                 Ok(WsClientEvent::ResponseCreate {
                     stream_id,
@@ -121,7 +176,44 @@ impl ResponsesWsMux {
                     raw_bytes,
                 })
             }
-            "response.cancel" | "ping" | "pong" => Ok(WsClientEvent::ControlPassthrough(raw_bytes)),
+            "ping" | "pong" => {
+                let ctrl: WsPingPongControl = serde_json::from_str(raw_text).map_err(|e| {
+                    MaskdError::BadRequest {
+                        code: "maskd_invalid_ws_control_event",
+                        message: format!("WS {ev_type} control frame contains disallowed fields: {e}"),
+                        field_location: None,
+                    }
+                })?;
+                if let Some(eid) = &ctrl.event_id {
+                    validate_ws_identifier(eid, "event_id")?;
+                }
+                let canonical = serde_json::to_vec(&ctrl)
+                    .map(Bytes::from)
+                    .map_err(|e| MaskdError::Internal(format!("serialize ws control: {e}")))?;
+                Ok(WsClientEvent::ControlPassthrough(canonical))
+            }
+            "response.cancel" => {
+                let ctrl: WsCancelControl = serde_json::from_str(raw_text).map_err(|e| {
+                    MaskdError::BadRequest {
+                        code: "maskd_invalid_ws_control_event",
+                        message: format!("WS response.cancel frame contains disallowed fields: {e}"),
+                        field_location: None,
+                    }
+                })?;
+                if let Some(eid) = &ctrl.event_id {
+                    validate_ws_identifier(eid, "event_id")?;
+                }
+                if let Some(rid) = &ctrl.response_id {
+                    validate_ws_identifier(rid, "response_id")?;
+                }
+                if let Some(sid) = &ctrl.stream_id {
+                    validate_ws_identifier(sid, "stream_id")?;
+                }
+                let canonical = serde_json::to_vec(&ctrl)
+                    .map(Bytes::from)
+                    .map_err(|e| MaskdError::Internal(format!("serialize ws cancel: {e}")))?;
+                Ok(WsClientEvent::ControlPassthrough(canonical))
+            }
             other => Err(MaskdError::BadRequest {
                 code: "maskd_unsupported_ws_event",
                 message: format!("unsupported WS event type '{other}'"),
@@ -130,19 +222,59 @@ impl ResponsesWsMux {
         }
     }
 
+    pub fn has_active_stream(&self, stream_id: &str) -> bool {
+        self.stream_restorers.contains_key(stream_id) || self.stream_entries.contains_key(stream_id)
+    }
+
+    pub fn resolve_stream_id(
+        &self,
+        stream_id: Option<&str>,
+        response_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(sid) = stream_id {
+            return Some(sid.to_string());
+        }
+        if let Some(rid) = response_id
+            && let Some(sid) = self.response_to_stream.get(rid)
+        {
+            return Some(sid.clone());
+        }
+        None
+    }
+
+    pub fn finish_stream(&mut self, stream_id: &str) {
+        self.stream_restorers.remove(stream_id);
+        self.stream_entries.remove(stream_id);
+        self.response_to_stream.retain(|_, sid| sid != stream_id);
+    }
+
     /// Register a newly masked `response.create` stream before sending upstream.
+    /// Rejects duplicate active `stream_id` to prevent concurrent stream hijacking.
     pub fn register_create(
         &mut self,
         stream_id: &str,
         restore_map: AuthorizedRestoreMap,
         authorized_entry_ids: Vec<Uuid>,
-    ) {
+    ) -> Result<()> {
+        if self.has_active_stream(stream_id) {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_duplicate_stream_id",
+                message: format!("stream_id '{stream_id}' already has an active stream"),
+                field_location: Some("/stream_id".into()),
+            });
+        }
         self.stream_entries
             .insert(stream_id.to_string(), (restore_map.clone(), authorized_entry_ids));
         self.stream_restorers.insert(
             stream_id.to_string(),
-            OpenAiResponsesSseRestorer::new(restore_map, self.tool_mode),
+            OpenAiResponsesSseRestorer::with_limits(
+                restore_map,
+                self.tool_mode,
+                self.max_event_bytes,
+                self.max_channels,
+            ),
         );
+        Ok(())
     }
 
     /// Register a masked `response.steer` targeting `target_response_id`.
@@ -239,7 +371,12 @@ impl ResponsesWsMux {
                         .insert(rid.clone(), (ps.restore_map.clone(), ps.authorized_entry_ids));
                     self.stream_restorers.insert(
                         sid,
-                        OpenAiResponsesSseRestorer::new(ps.restore_map, self.tool_mode),
+                        OpenAiResponsesSseRestorer::with_limits(
+                            ps.restore_map,
+                            self.tool_mode,
+                            self.max_event_bytes,
+                            self.max_channels,
+                        ),
                     );
                     new_lineage_to_commit = Some((rid.clone(), parent_id));
                 } else {

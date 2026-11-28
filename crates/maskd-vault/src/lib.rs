@@ -4,24 +4,28 @@
 pub mod restorer;
 
 pub use restorer::{
-    escape_json_string_interior, AuthorizedRestoreMap, RestoreChannelMode, StreamRestorer,
+    escape_json_string_interior, AuthorizedAliasEntry, AuthorizedRestoreMap, RestoreCapability,
+    RestoreChannelMode, StreamRestorer,
 };
 
 use chrono::{Duration as ChronoDuration, Utc};
 use maskd_core::{
-    CoverageReport, CoverageStatus, DispatchTokenIssuer, EntityAction, EntityCategory, MaskdError,
-    PlaceholderConfig, PreparedDispatchToken, ProtocolKind, Result, ScanUnit, Span,
+    CoverageReport, CoverageStatus, DispatchTokenIssuer, EntityAction, EntityCategory,
+    ExecutableRestorePolicy, MaskdError, PlaceholderConfig, PreparedDispatchToken, ProtocolKind,
+    Result, ScanUnit, Span,
 };
 use maskd_crypto::{MasterKeyring, SessionKeyMaterial, WrappedDek};
 use maskd_store::{
-    MaskdStore, NewVaultEntry, RequestCommitInput, SessionRecord, UpstreamObjectRecord,
-    VaultEntryRecord,
+    MaskdStore, NewVaultEntry, RequestCommitInput, SessionDekUpdate, SessionRecord,
+    UpstreamObjectRecord, VaultEntryRecord,
 };
 use moka::sync::Cache as MokaCache;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -37,7 +41,7 @@ pub struct DecryptedEntry {
 
 #[derive(Clone)]
 struct CachedSessionState {
-    _session: SessionRecord,
+    session: SessionRecord,
     _key_material: SessionKeyMaterial,
     by_orig_hmac: HashMap<[u8; 32], DecryptedEntry>,
     by_entry_id: HashMap<Uuid, DecryptedEntry>,
@@ -89,11 +93,17 @@ pub struct SignedBlockProjection {
 pub struct VaultService {
     store: MaskdStore,
     keyring: Arc<parking_lot_or_std::RwLock<MasterKeyring>>,
+    keyring_file: Option<PathBuf>,
     issuer: DispatchTokenIssuer,
     session_cache: MokaCache<(Uuid, i64), Arc<CachedSessionState>>,
     placeholder_cfg: PlaceholderConfig,
     literal_re: Arc<Regex>,
     max_restored_response_bytes: usize,
+    idle_ttl_secs: u64,
+    executable_restore: ExecutableRestorePolicy,
+    executable_restore_categories: Vec<EntityCategory>,
+    allow_shell_restore: bool,
+    max_executable_uses_per_alias: usize,
 }
 
 mod parking_lot_or_std {
@@ -123,11 +133,17 @@ impl VaultService {
         Self {
             store,
             keyring: Arc::new(parking_lot_or_std::RwLock::new(keyring)),
+            keyring_file: None,
             issuer,
             session_cache,
             placeholder_cfg,
             literal_re,
             max_restored_response_bytes: 128 * 1024 * 1024,
+            idle_ttl_secs: 24 * 3600,
+            executable_restore: ExecutableRestorePolicy::DenyAll,
+            executable_restore_categories: Vec::new(),
+            allow_shell_restore: false,
+            max_executable_uses_per_alias: 16,
         }
     }
 
@@ -136,17 +152,125 @@ impl VaultService {
         self
     }
 
+    pub fn with_keyring_file(mut self, path: Option<PathBuf>) -> Self {
+        self.keyring_file = path;
+        self
+    }
+
+    pub fn with_idle_ttl_secs(mut self, secs: u64) -> Self {
+        self.idle_ttl_secs = secs.max(1);
+        self
+    }
+
+    pub fn with_executable_restore_policy(
+        mut self,
+        policy: ExecutableRestorePolicy,
+        categories: Vec<EntityCategory>,
+        allow_shell_restore: bool,
+        max_uses: usize,
+    ) -> Self {
+        self.executable_restore = policy;
+        self.executable_restore_categories = categories;
+        self.allow_shell_restore = allow_shell_restore;
+        self.max_executable_uses_per_alias = max_uses;
+        self
+    }
+
     pub fn store(&self) -> &MaskdStore {
         &self.store
     }
 
-    pub fn rotate_kek(&self, new_key_id: String, new_secret: [u8; 32]) -> Result<()> {
-        let mut kr = self
-            .keyring
-            .write()
-            .map_err(|_| MaskdError::Internal("keyring lock poisoned".into()))?;
-        kr.rotate_kek(new_key_id, new_secret);
-        Ok(())
+    /// Durably rotate KEK:
+    /// 1. Requires a configured durable keyring file so new keys survive restart.
+    /// 2. Persists the updated keyring atomically to disk and verifies reload BEFORE activation.
+    /// 3. Activates the new KEK in memory.
+    /// 4. Transactionally rewraps all active sessions' DEKs onto the new KEK.
+    pub async fn rotate_kek(&self, new_key_id: String, new_secret: [u8; 32]) -> Result<u64> {
+        let Some(keyring_path) = &self.keyring_file else {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_durable_keyring_required",
+                message: "KEK rotation requires a durable versioned keyring provider (session.keyring_file or session.master_key_file)".into(),
+                field_location: Some("session.keyring_file".into()),
+            });
+        };
+        if new_key_id.trim().is_empty() {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_invalid_kek_id",
+                message: "new_key_id must not be empty".into(),
+                field_location: Some("new_key_id".into()),
+            });
+        }
+
+        // Prepare candidate keyring, persist atomically, and verify reload BEFORE activating.
+        let (candidate_kr, dataset_uuid) = {
+            let kr = self
+                .keyring
+                .read()
+                .map_err(|_| MaskdError::Internal("keyring lock poisoned".into()))?;
+            let mut next = kr.clone();
+            next.rotate_kek(new_key_id.clone(), new_secret);
+            (next, kr.dataset_uuid)
+        };
+        candidate_kr.save_to_file(keyring_path)?;
+        let verified = MasterKeyring::load_from_file(dataset_uuid, keyring_path)?;
+        if verified.active_key_id != new_key_id || !verified.has_key(&new_key_id) {
+            return Err(MaskdError::ServiceUnavailable {
+                code: "maskd_keyring_unavailable",
+                message: "persisted keyring reload verification failed before activation".into(),
+            });
+        }
+
+        {
+            let mut kr = self
+                .keyring
+                .write()
+                .map_err(|_| MaskdError::Internal("keyring lock poisoned".into()))?;
+            *kr = verified.clone();
+        }
+
+        // Rewrap all active non-revoked sessions onto the new KEK transactionally.
+        let sessions = self
+            .store
+            .list_active_sessions_for_rewrap(&new_key_id)
+            .await?;
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let mut updates = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let wrapped = WrappedDek {
+                key_id: s.wrapped_dek_key_id,
+                nonce: s.wrapped_dek_nonce,
+                ciphertext: s.wrapped_dek_ct,
+            };
+            let rewrapped = verified.rewrap_session_dek(&s.subject_id, s.session_id, &wrapped)?;
+            updates.push(SessionDekUpdate {
+                session_id: s.session_id,
+                wrapped_dek_key_id: rewrapped.key_id,
+                wrapped_dek_nonce: rewrapped.nonce,
+                wrapped_dek_ct: rewrapped.ciphertext,
+            });
+        }
+        let migrated = self.store.rewrap_session_deks(updates).await?;
+        Ok(migrated)
+    }
+
+    /// Revalidate session revocation, generation fence, and idle/absolute expiry in the durable store,
+    /// renewing sliding idle expiry on success (used per WebSocket turn).
+    pub async fn validate_and_renew_session(
+        &self,
+        session: &SessionHandle,
+        idle_ttl_secs: u64,
+    ) -> Result<()> {
+        let res = self
+            .store
+            .validate_and_renew_session(session.session_id, session.generation, idle_ttl_secs)
+            .await;
+        if res.is_err() {
+            self.session_cache
+                .invalidate(&(session.session_id, session.generation));
+        }
+        res.map(|_| ())
     }
 
     pub fn selector_fingerprints(&self, raw_api_key: &str) -> Result<Vec<[u8; 32]>> {
@@ -327,12 +451,16 @@ impl VaultService {
         let mut new_entries_by_hmac: HashMap<[u8; 32], NewVaultEntry> = HashMap::new();
         let mut authorized_existing_ids: HashSet<Uuid> =
             inherited_entry_ids.iter().copied().collect();
-        let mut request_aliases: HashMap<String, String> = HashMap::new();
+        let mut request_aliases: HashMap<String, AuthorizedAliasEntry> = HashMap::new();
 
-        // Populate inherited entries into request restore map
+        // Populate inherited entries into request restore map with capability separation
         for eid in &inherited_entry_ids {
             if let Some(ent) = state.by_entry_id.get(eid) {
-                request_aliases.insert(ent.alias.clone(), ent.original_utf8.clone());
+                let cat = entity_category_from_tag(&ent.entity_type);
+                request_aliases.insert(
+                    ent.alias.clone(),
+                    self.build_restore_entry(ent.original_utf8.clone(), cat, ent.is_literal_escape),
+                );
             }
         }
 
@@ -411,7 +539,15 @@ impl VaultService {
 
                 let alias = if let Some(existing) = state.by_orig_hmac.get(&orig_hmac) {
                     authorized_existing_ids.insert(existing.entry_id);
-                    request_aliases.insert(existing.alias.clone(), existing.original_utf8.clone());
+                    let cat = entity_category_from_tag(&existing.entity_type);
+                    request_aliases.insert(
+                        existing.alias.clone(),
+                        self.build_restore_entry(
+                            existing.original_utf8.clone(),
+                            cat,
+                            existing.is_literal_escape,
+                        ),
+                    );
                     existing.alias.clone()
                 } else if let Some(pending) = new_entries_by_hmac.get(&orig_hmac) {
                     pending.alias.clone()
@@ -448,7 +584,14 @@ impl VaultService {
                         orig_slice.as_bytes(),
                     )?;
                     known_aliases.insert(alias.clone(), orig_hmac);
-                    request_aliases.insert(alias.clone(), orig_slice.to_string());
+                    request_aliases.insert(
+                        alias.clone(),
+                        self.build_restore_entry(
+                            orig_slice.to_string(),
+                            item.category,
+                            item.is_literal,
+                        ),
+                    );
                     new_entries_by_hmac.insert(
                         orig_hmac,
                         NewVaultEntry {
@@ -507,6 +650,7 @@ impl VaultService {
             coverage_status: cov_status.as_str().to_string(),
             new_entries: new_entries_by_hmac.values().cloned().collect(),
             authorized_existing_entry_ids: authorized_existing_ids.iter().copied().collect(),
+            renew_idle_ttl_secs: self.idle_ttl_secs,
         };
 
         let committed = self.store.commit_request_and_entries(commit_input).await?;
@@ -532,7 +676,11 @@ impl VaultService {
                     let orig_str = String::from_utf8(orig_pt.to_vec())
                         .map_err(|e| MaskdError::Internal(format!("utf8 entry decode: {e}")))?;
                     request_aliases.remove(&proposed.alias);
-                    request_aliases.insert(winner.alias.clone(), orig_str);
+                    let cat = entity_category_from_tag(&winner.entity_type);
+                    request_aliases.insert(
+                        winner.alias.clone(),
+                        self.build_restore_entry(orig_str, cat, winner.is_literal_escape),
+                    );
                     rewrites_needed.insert(proposed.alias.clone(), winner.alias.clone());
                 }
         }
@@ -560,7 +708,7 @@ impl VaultService {
             manifest_digest,
         );
 
-        let restore_map = AuthorizedRestoreMap::new(
+        let restore_map = AuthorizedRestoreMap::new_with_capabilities(
             self.placeholder_cfg.prefix.as_bytes().to_vec(),
             self.placeholder_cfg.suffix.as_bytes().to_vec(),
             request_aliases,
@@ -612,7 +760,8 @@ impl VaultService {
             .await
     }
 
-    /// Look up local `response_id` lineage if owned by the same `(subject_id, upstream_id)`.
+    /// Look up local `response_id` lineage if owned by the same `(subject_id, upstream_id)`
+    /// and verify `object_kind`, expiry, and live owning session generation.
     pub async fn lookup_response_lineage(
         &self,
         response_id: &str,
@@ -621,12 +770,25 @@ impl VaultService {
     ) -> Result<Option<(Uuid, Vec<Uuid>)>> {
         let Some(rec) = self
             .store
-            .get_upstream_object(response_id, subject_id, upstream_id)
+            .get_upstream_object("response_id", response_id, subject_id, upstream_id)
             .await?
         else {
             return Ok(None);
         };
-        if Utc::now() > rec.expires_at {
+        let now = Utc::now();
+        if rec.object_kind != "response_id" || now > rec.expires_at {
+            return Ok(None);
+        }
+        let Some(sess) = self.store.get_session_by_id(rec.session_id).await? else {
+            return Ok(None);
+        };
+        if sess.revoked
+            || sess.subject_id != subject_id
+            || sess.upstream_id != upstream_id
+            || sess.generation != rec.session_generation
+            || now > sess.idle_expires_at
+            || now > sess.abs_expires_at
+        {
             return Ok(None);
         }
         Ok(Some((rec.session_id, rec.inherited_entry_ids)))
@@ -684,12 +846,21 @@ impl VaultService {
     ) -> Result<Option<(String, Vec<Uuid>)>> {
         let Some(rec) = self
             .store
-            .get_upstream_object(signature, &session.subject_id, &session.upstream_id)
+            .get_upstream_object(
+                "anthropic_thinking_sig",
+                signature,
+                &session.subject_id,
+                &session.upstream_id,
+            )
             .await?
         else {
             return Ok(None);
         };
-        if rec.session_id != session.session_id || rec.session_generation != session.generation {
+        if rec.object_kind != "anthropic_thinking_sig"
+            || rec.session_id != session.session_id
+            || rec.session_generation != session.generation
+            || Utc::now() > rec.expires_at
+        {
             return Ok(None);
         }
         if &rec.fingerprint != client_typed_fingerprint {
@@ -741,7 +912,8 @@ impl VaultService {
             .await
     }
 
-    /// Look up local Gemini `continuationToken` lineage if owned by the same `(subject_id, upstream_id)`.
+    /// Look up local Gemini `continuationToken` lineage if owned by the same `(subject_id, upstream_id)`
+    /// and verify `object_kind`, expiry, and live owning session generation.
     pub async fn lookup_continuation_token(
         &self,
         token: &str,
@@ -751,12 +923,25 @@ impl VaultService {
         let obj_id = format!("gem_cont:{}", hex::encode(sha256_bytes(token.as_bytes())));
         let Some(rec) = self
             .store
-            .get_upstream_object(&obj_id, subject_id, upstream_id)
+            .get_upstream_object("gemini_continuation", &obj_id, subject_id, upstream_id)
             .await?
         else {
             return Ok(None);
         };
-        if rec.object_kind != "gemini_continuation" || Utc::now() > rec.expires_at {
+        let now = Utc::now();
+        if rec.object_kind != "gemini_continuation" || now > rec.expires_at {
+            return Ok(None);
+        }
+        let Some(sess) = self.store.get_session_by_id(rec.session_id).await? else {
+            return Ok(None);
+        };
+        if sess.revoked
+            || sess.subject_id != subject_id
+            || sess.upstream_id != upstream_id
+            || sess.generation != rec.session_generation
+            || now > sess.idle_expires_at
+            || now > sess.abs_expires_at
+        {
             return Ok(None);
         }
         Ok(Some((rec.session_id, rec.inherited_entry_ids)))
@@ -815,7 +1000,12 @@ impl VaultService {
         let obj_id = format!("gem_sig:{}", hex::encode(sha256_bytes(signature.as_bytes())));
         let Some(rec) = self
             .store
-            .get_upstream_object(&obj_id, &session.subject_id, &session.upstream_id)
+            .get_upstream_object(
+                "gemini_thought_sig",
+                &obj_id,
+                &session.subject_id,
+                &session.upstream_id,
+            )
             .await?
         else {
             return Ok(None);
@@ -823,6 +1013,7 @@ impl VaultService {
         if rec.object_kind != "gemini_thought_sig"
             || rec.session_id != session.session_id
             || rec.session_generation != session.generation
+            || Utc::now() > rec.expires_at
         {
             return Ok(None);
         }
@@ -841,13 +1032,54 @@ impl VaultService {
         Ok(Some((proj.upstream_masked_json, rec.inherited_entry_ids)))
     }
 
+    fn build_restore_entry(
+        &self,
+        original: String,
+        category: EntityCategory,
+        is_literal_escape: bool,
+    ) -> AuthorizedAliasEntry {
+        // Literal escapes represent harmless user text that looked like a placeholder;
+        // real sensitive entities require explicit executable restoration capability.
+        let (allow_tool, allow_shell) = if is_literal_escape {
+            (true, true)
+        } else {
+            let tool = match self.executable_restore {
+                ExecutableRestorePolicy::DenyAll => false,
+                ExecutableRestorePolicy::AllowApprovedCategories => {
+                    category != EntityCategory::Secret
+                        && self.executable_restore_categories.contains(&category)
+                }
+                ExecutableRestorePolicy::AllowAll => true,
+            };
+            let shell = tool && self.allow_shell_restore && category != EntityCategory::Secret;
+            (tool, shell)
+        };
+        AuthorizedAliasEntry {
+            original,
+            category,
+            allow_executable_tool: allow_tool,
+            allow_executable_shell: allow_shell,
+            max_executable_uses: self.max_executable_uses_per_alias,
+            executable_uses: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     async fn load_or_hydrate_session_state(
         &self,
         session: &SessionHandle,
     ) -> Result<Arc<CachedSessionState>> {
         let key = (session.session_id, session.generation);
+        let now = Utc::now();
         if let Some(cached) = self.session_cache.get(&key) {
-            return Ok(cached);
+            if now > cached.session.abs_expires_at {
+                self.session_cache.invalidate(&key);
+                return Err(MaskdError::Unauthorized("session absolute TTL expired".into()));
+            }
+            if now <= cached.session.idle_expires_at {
+                return Ok(cached);
+            }
+            // Idle expiry elapsed since cache population — fall through to verify against DB.
+            self.session_cache.invalidate(&key);
         }
 
         let db_sess = self
@@ -855,9 +1087,13 @@ impl VaultService {
             .get_session_by_id(session.session_id)
             .await?
             .ok_or_else(|| MaskdError::Unauthorized("session missing".into()))?;
-        if db_sess.revoked || db_sess.generation != session.generation {
+        if db_sess.revoked
+            || db_sess.generation != session.generation
+            || now > db_sess.idle_expires_at
+            || now > db_sess.abs_expires_at
+        {
             return Err(MaskdError::Unauthorized(
-                "session revoked or generation invalidated".into(),
+                "session revoked, expired, or generation invalidated".into(),
             ));
         }
 
@@ -888,13 +1124,35 @@ impl VaultService {
         }
 
         let state = Arc::new(CachedSessionState {
-            _session: db_sess,
+            session: db_sess,
             _key_material: session.key_material.clone(),
             by_orig_hmac,
             by_entry_id,
         });
         self.session_cache.insert(key, Arc::clone(&state));
         Ok(state)
+    }
+}
+
+fn entity_category_from_tag(tag: &str) -> EntityCategory {
+    match tag {
+        "PERSON" => EntityCategory::Person,
+        "PHONE" => EntityCategory::Phone,
+        "EMAIL" => EntityCategory::Email,
+        "ADDRESS" => EntityCategory::Address,
+        "ID_CARD" => EntityCategory::IdCard,
+        "BANK_CARD" => EntityCategory::BankCard,
+        "CREDIT_CODE" => EntityCategory::CreditCode,
+        "PLATE" => EntityCategory::Plate,
+        "PASSPORT" => EntityCategory::Passport,
+        "ACCOUNT" => EntityCategory::Account,
+        "URL" => EntityCategory::Url,
+        "IP" => EntityCategory::Ip,
+        "MAC" => EntityCategory::Mac,
+        "PATH" => EntityCategory::Path,
+        "DATE" => EntityCategory::Date,
+        "SECRET" => EntityCategory::Secret,
+        _ => EntityCategory::Custom,
     }
 }
 
@@ -1022,6 +1280,7 @@ mod tests {
             postgres_url: None,
             postgres_max_pool_size: 4,
             sqlite_group_commit_ms: 1,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1106,6 +1365,7 @@ mod tests {
             postgres_url: None,
             postgres_max_pool_size: 4,
             sqlite_group_commit_ms: 0,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1191,6 +1451,7 @@ mod tests {
             postgres_url: None,
             postgres_max_pool_size: 4,
             sqlite_group_commit_ms: 0,
+            ..Default::default()
         })
         .await
         .unwrap();

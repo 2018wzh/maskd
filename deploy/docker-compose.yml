@@ -2,14 +2,27 @@ services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    networks:
+      - maskd_internal
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${MASKD_PG_PASSWORD:-maskd-change-me}
+      POSTGRES_PASSWORD: ${MASKD_PG_SUPERUSER_PASSWORD:?MASKD_PG_SUPERUSER_PASSWORD must be set to a strong secret}
+      MASKD_PG_APP_PASSWORD: ${MASKD_PG_APP_PASSWORD:?MASKD_PG_APP_PASSWORD must be set to a strong secret}
       POSTGRES_DB: maskd
+    command:
+      - "postgres"
+      - "-c"
+      - "ssl=on"
+      - "-c"
+      - "ssl_cert_file=/etc/postgresql/certs/pg-server.crt"
+      - "-c"
+      - "ssl_key_file=/etc/postgresql/certs/pg-server.key"
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/01-maskd-role.sh:ro
+      - ${MASKD_PG_CERTS_DIR:?MASKD_PG_CERTS_DIR must point to directory containing pg-server.crt and pg-server.key}:/etc/postgresql/certs:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d maskd"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -24,14 +37,19 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - maskd_edge
+      - maskd_internal
     ports:
       - "8443:8443"
-      - "127.0.0.1:9090:9090"
     environment:
-      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY}
-      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:-maskd-admin}
+      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY:?MASKD_MASTER_KEY must be set to a 32-byte hex/high-entropy secret}
+      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:?MASKD_ADMIN_BOOTSTRAP must be set to a >=16-char high-entropy password}
+      MASKD_POSTGRES_URL: "postgres://maskd_app:${MASKD_PG_APP_PASSWORD:?MASKD_PG_APP_PASSWORD must be set}@postgres:5432/maskd"
     volumes:
       - ../configs/serve.docker.yaml:/etc/maskd/config.yaml:ro
+      - ${MASKD_TLS_CERTS_DIR:?MASKD_TLS_CERTS_DIR must point to directory containing tls.crt, tls.key, and pg-ca.crt}:/etc/maskd/certs:ro
+      - maskd_state:/var/lib/maskd
       - ../models:/models:ro
     command: ["serve", "--config", "/etc/maskd/config.yaml"]
 
@@ -49,16 +67,27 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - maskd_edge
+      - maskd_internal
     ports:
       - "8443:8443"
-      - "127.0.0.1:9090:9090"
     environment:
-      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY}
-      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:-maskd-admin}
+      MASKD_MASTER_KEY: ${MASKD_MASTER_KEY:?MASKD_MASTER_KEY must be set to a 32-byte hex/high-entropy secret}
+      MASKD_ADMIN_BOOTSTRAP: ${MASKD_ADMIN_BOOTSTRAP:?MASKD_ADMIN_BOOTSTRAP must be set to a >=16-char high-entropy password}
+      MASKD_POSTGRES_URL: "postgres://maskd_app:${MASKD_PG_APP_PASSWORD:?MASKD_PG_APP_PASSWORD must be set}@postgres:5432/maskd"
     volumes:
       - ../configs/serve.docker.yaml:/etc/maskd/config.yaml:ro
+      - ${MASKD_TLS_CERTS_DIR:?MASKD_TLS_CERTS_DIR must point to directory containing tls.crt, tls.key, and pg-ca.crt}:/etc/maskd/certs:ro
+      - maskd_state:/var/lib/maskd
       - ../models:/models:ro
     command: ["serve", "--config", "/etc/maskd/config.yaml"]
 
+networks:
+  maskd_edge:
+  maskd_internal:
+    internal: true
+
 volumes:
   pg_data:
+  maskd_state:

@@ -8,10 +8,11 @@ pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub use budget::{MemoryBudgetSemaphore, MemoryPermit};
 pub use config::{
-    AdminConfig, CacheConfig, EntityAction, InferenceConfig, KeySelectionMode, LimitsConfig,
-    MaskdConfig, MissingSessionPolicy, OpfDeviceKind, PlaceholderConfig, PolicyConfig,
-    PrivacyConfig, RouteConfig, RuntimeMode, SessionConfig, StoreConfig, StoreKind,
-    TelemetryConfig, ToolArgsRestoreMode, UpstreamConfig,
+    is_loopback_listen, parse_passthrough_rule, redact_url_userinfo, redact_yaml_secrets,
+    AdminConfig, CacheConfig, EntityAction, ExecutableRestorePolicy, InferenceConfig,
+    KeySelectionMode, LimitsConfig, MaskdConfig, MissingSessionPolicy, OpfDeviceKind,
+    PlaceholderConfig, PolicyConfig, PostgresTlsMode, PrivacyConfig, RouteConfig, RuntimeMode,
+    SessionConfig, StoreConfig, StoreKind, TelemetryConfig, ToolArgsRestoreMode, UpstreamConfig,
 };
 pub use error::{MaskdError, Result};
 

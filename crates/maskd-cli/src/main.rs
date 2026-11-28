@@ -243,39 +243,59 @@ async fn main() -> Result<()> {
     }
 }
 
-fn load_master_keyring(cfg: &MaskdConfig, persist_local: bool) -> Result<MasterKeyring> {
+fn load_master_keyring(
+    cfg: &MaskdConfig,
+    persist_local: bool,
+) -> Result<(MasterKeyring, Option<PathBuf>)> {
     let hash = Sha256::digest(cfg.upstream.id.as_bytes());
     let mut bytes16 = [0u8; 16];
     bytes16.copy_from_slice(&hash[..16]);
     let ds = Uuid::from_bytes(bytes16);
-    if let Some(file) = &cfg.session.master_key_file
-        && file.exists() {
-            let s = std::fs::read_to_string(file)
-                .with_context(|| format!("reading master_key_file {}", file.display()))?;
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Ok(MasterKeyring::from_passphrase_or_hex(ds, trimmed));
-            }
+
+    // 1. Versioned durable keyring file (recommended for KEK rotation persistence)
+    if let Some(kr_file) = &cfg.session.keyring_file {
+        if kr_file.exists() {
+            let kr = MasterKeyring::load_from_file(ds, kr_file)
+                .with_context(|| format!("loading keyring_file {}", kr_file.display()))?;
+            return Ok((kr, Some(kr_file.clone())));
         }
-    if let Some(env_name) = &cfg.session.master_key_env
-        && let Ok(val) = std::env::var(env_name) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(MasterKeyring::from_passphrase_or_hex(ds, trimmed));
-            }
+        // Initialize new durable keyring file from env/master_key_file (or random in local mode)
+        if let Some(kr) = load_initial_keyring_from_sources(cfg, ds)? {
+            kr.save_to_file(kr_file)
+                .with_context(|| format!("initializing keyring_file {}", kr_file.display()))?;
+            return Ok((kr, Some(kr_file.clone())));
         }
+        if cfg.mode == RuntimeMode::Serve {
+            anyhow::bail!(
+                "session.keyring_file {} does not exist and no initial master key env/file was supplied in serve mode",
+                kr_file.display()
+            );
+        }
+        let mut raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let kr = MasterKeyring::from_passphrase_or_hex(ds, &hex::encode(raw));
+        kr.save_to_file(kr_file)
+            .with_context(|| format!("creating local keyring_file {}", kr_file.display()))?;
+        return Ok((kr, Some(kr_file.clone())));
+    }
+
+    // 2. Explicit master_keys_env / master_key_file / master_key_env
+    if let Some(kr) = load_initial_keyring_from_sources(cfg, ds)? {
+        return Ok((kr, None));
+    }
+
     if !persist_local {
         let mut eph = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut eph);
-        return Ok(MasterKeyring::from_passphrase_or_hex(ds, &hex::encode(eph)));
+        return Ok((MasterKeyring::from_passphrase_or_hex(ds, &hex::encode(eph)), None));
     }
     if cfg.mode == RuntimeMode::Serve {
         anyhow::bail!(
-            "MASKD_MASTER_KEY environment variable or session.master_key_file is required in serve mode"
+            "session.keyring_file, MASKD_MASTER_KEYS, MASKD_MASTER_KEY, or session.master_key_file is required in serve mode"
         );
     }
 
-    // In local mode, auto-persist a dedicated random master.key alongside core.db with 0600 permissions
+    // In local mode, auto-persist a durable versioned keyring alongside core.db with 0600 permissions
     let key_dir = cfg
         .store
         .sqlite_core_path
@@ -283,38 +303,67 @@ fn load_master_keyring(cfg: &MaskdConfig, persist_local: bool) -> Result<MasterK
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("./data"));
     std::fs::create_dir_all(key_dir)?;
-    let local_key_path = key_dir.join("master.key");
-    if local_key_path.exists() {
-        let existing = std::fs::read_to_string(&local_key_path)?;
+    let local_keyring_path = key_dir.join("master.keyring.json");
+    if local_keyring_path.exists() {
+        let kr = MasterKeyring::load_from_file(ds, &local_keyring_path)?;
+        return Ok((kr, Some(local_keyring_path)));
+    }
+    let legacy_key_path = key_dir.join("master.key");
+    if legacy_key_path.exists() {
+        let existing = std::fs::read_to_string(&legacy_key_path)?;
         let trimmed = existing.trim();
         if !trimmed.is_empty() {
-            return Ok(MasterKeyring::from_passphrase_or_hex(ds, trimmed));
+            let kr = MasterKeyring::from_passphrase_or_hex(ds, trimmed);
+            kr.save_to_file(&local_keyring_path)?;
+            return Ok((kr, Some(local_keyring_path)));
         }
     }
     let mut raw = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut raw);
     let hex_key = hex::encode(raw);
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&local_key_path)?;
-        writeln!(f, "{hex_key}")?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&local_key_path, format!("{hex_key}\n"))?;
-    }
+    let kr = MasterKeyring::from_passphrase_or_hex(ds, &hex_key);
+    kr.save_to_file(&local_keyring_path)?;
     tracing::info!(
-        path = %local_key_path.display(),
-        "Generated persistent local master key with 0600 permissions"
+        path = %local_keyring_path.display(),
+        "Generated persistent local versioned keyring with 0600 permissions"
     );
-    Ok(MasterKeyring::from_passphrase_or_hex(ds, &hex_key))
+    Ok((kr, Some(local_keyring_path)))
+}
+
+fn load_initial_keyring_from_sources(cfg: &MaskdConfig, ds: Uuid) -> Result<Option<MasterKeyring>> {
+    if let Some(env_name) = &cfg.session.master_keys_env
+        && let Ok(val) = std::env::var(env_name)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(
+                MasterKeyring::from_env_spec(ds, trimmed)
+                    .with_context(|| format!("parsing {env_name}"))?,
+            ));
+        }
+    }
+    if let Some(file) = &cfg.session.master_key_file
+        && file.exists()
+    {
+        let s = std::fs::read_to_string(file)
+            .with_context(|| format!("reading master_key_file {}", file.display()))?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('{') {
+                return Ok(Some(MasterKeyring::load_from_file(ds, file)?));
+            }
+            return Ok(Some(MasterKeyring::from_passphrase_or_hex(ds, trimmed)));
+        }
+    }
+    if let Some(env_name) = &cfg.session.master_key_env
+        && let Ok(val) = std::env::var(env_name)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(MasterKeyring::from_passphrase_or_hex(ds, trimmed)));
+        }
+    }
+    Ok(None)
 }
 
 async fn build_runtime(
@@ -326,23 +375,29 @@ async fn build_runtime(
     if recovered > 0 {
         tracing::warn!(recovered, "Marked stale 'prepared' requests from prior run as 'outcome_unknown'");
     }
-    let kr = load_master_keyring(&cfg, persist_local)?;
+    let (kr, keyring_file) = load_master_keyring(&cfg, persist_local)?;
     let cache_key = *kr.cache_key();
 
     let mut barrier_secret = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut barrier_secret);
     let barrier = DispatchBarrierPair::new_random(barrier_secret);
 
-    let vault = Arc::new(
-        VaultService::new(
-            store.clone(),
-            kr,
-            barrier.issuer(),
-            cfg.cache.vault_cache_bytes,
-            cfg.privacy.placeholder.clone(),
-        )
-        .with_max_restore_bytes(cfg.limits.max_restored_response_bytes),
+    let vault_svc = VaultService::new(
+        store.clone(),
+        kr,
+        barrier.issuer(),
+        cfg.cache.vault_cache_bytes,
+        cfg.privacy.placeholder.clone(),
+    )
+    .with_max_restore_bytes(cfg.limits.max_restored_response_bytes)
+    .with_idle_ttl_secs(cfg.session.idle_ttl_secs)
+    .with_executable_restore_policy(
+        cfg.privacy.executable_restore,
+        cfg.privacy.executable_restore_categories.clone(),
+        cfg.privacy.allow_shell_restore,
+        cfg.privacy.max_executable_uses_per_alias,
     );
+    let vault = Arc::new(vault_svc.with_keyring_file(keyring_file));
 
     let mut dict_entries = Vec::new();
     if let Some(pol) = cfg.policies.get("default") {
@@ -371,16 +426,23 @@ async fn build_runtime(
 
     let opf_backend: Option<Arc<dyn AsyncDetectorBackend>> =
         opf_detector.as_ref().map(|d| Arc::clone(d) as Arc<dyn AsyncDetectorBackend>);
-    let pipeline = Arc::new(DetectionPipeline::with_cache_config(
-        dict,
-        opf_backend,
-        cfg.cache.unit_cache_bytes.min(128 * 1024 * 1024),
-        cache_key,
-    ));
+    let pipeline = Arc::new(
+        DetectionPipeline::with_cache_config(
+            dict,
+            opf_backend,
+            cfg.cache.unit_cache_bytes.min(128 * 1024 * 1024),
+            cache_key,
+        )
+        .with_limits(
+            cfg.limits.max_decoded_text_bytes,
+            cfg.limits.max_detected_spans,
+        ),
+    );
 
-    // Seed initial config revision if empty
+    // Seed initial config revision if empty — always redact embedded credentials before persisting
     if store.latest_config_revision().await?.is_none() {
-        let yaml = serde_yaml::to_string(&cfg)?;
+        let redacted_cfg = cfg.redact_secrets();
+        let yaml = serde_yaml::to_string(&redacted_cfg)?;
         let sha = hex::encode(Sha256::digest(yaml.as_bytes()));
         let _ = store.publish_config_revision(None, &yaml, &sha, "system-init").await;
     }
@@ -390,6 +452,9 @@ async fn build_runtime(
 }
 
 async fn run_server(cfg: MaskdConfig) -> Result<()> {
+    // Enforce mode-specific transport, passthrough, and limit validation BEFORE binding sockets.
+    cfg.validate()?;
+
     let proxy_listen = cfg.listen.clone();
     let admin_listen = cfg.admin.listen.clone();
     let admin_enabled = cfg.admin.enabled;
@@ -438,21 +503,29 @@ async fn run_server(cfg: MaskdConfig) -> Result<()> {
         if admin_enabled {
             let admin_app = build_admin_router(admin_state);
             let admin_listener = TcpListener::bind(&admin_listen).await?;
-            tracing::info!(addr = %admin_listen, "maskd admin console listening");
-            let mut admin_rx = shutdown_rx.clone();
-            let admin_fut = async move {
-                axum::serve(
-                    admin_listener,
-                    admin_app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move {
-                    let _ = admin_rx.changed().await;
-                })
-                .await
-                .map_err(anyhow::Error::from)
-            };
-            let tls_fut = serve_tls_loop(proxy_listener, acceptor, proxy_app, shutdown_rx);
-            tokio::try_join!(tls_fut, admin_fut)?;
+            let admin_rx = shutdown_rx.clone();
+            if maskd_core::is_loopback_listen(&admin_listen) {
+                tracing::info!(addr = %admin_listen, "maskd admin console listening (loopback)");
+                let mut admin_rx = admin_rx;
+                let admin_fut = async move {
+                    axum::serve(
+                        admin_listener,
+                        admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = admin_rx.changed().await;
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                };
+                let tls_fut = serve_tls_loop(proxy_listener, acceptor, proxy_app, shutdown_rx);
+                tokio::try_join!(tls_fut, admin_fut)?;
+            } else {
+                tracing::info!(addr = %admin_listen, "maskd admin console listening (TLS enabled)");
+                let admin_tls_fut = serve_tls_loop(admin_listener, acceptor.clone(), admin_app, admin_rx);
+                let tls_fut = serve_tls_loop(proxy_listener, acceptor, proxy_app, shutdown_rx);
+                tokio::try_join!(tls_fut, admin_tls_fut)?;
+            }
         } else {
             serve_tls_loop(proxy_listener, acceptor, proxy_app, shutdown_rx).await?;
         }
@@ -683,7 +756,7 @@ async fn run_admin_subcommand(cfg: MaskdConfig, sub: AdminCmd) -> Result<()> {
             policy,
         } => {
             let store = MaskdStore::open(&cfg.store).await?;
-            let kr = load_master_keyring(&cfg, true)?;
+            let (kr, _) = load_master_keyring(&cfg, true)?;
             let (kid, khmac) = kr.active_selector_fingerprint(&key);
             let id = Uuid::new_v4();
             store
@@ -797,6 +870,7 @@ async fn run_benchmarks(
             postgres_url: None,
             postgres_max_pool_size: 16,
             sqlite_group_commit_ms: 1,
+            ..Default::default()
         },
         ..Default::default()
     };

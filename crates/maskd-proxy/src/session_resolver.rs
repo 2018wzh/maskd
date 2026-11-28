@@ -24,73 +24,255 @@ pub enum AuthDecision {
     },
 }
 
-/// Extract upstream API credentials from `Authorization: Bearer ...`, `x-api-key`, `x-goog-api-key`,
-/// or `?key=...` query parameter. Rejects duplicate occurrences of the same auth header with `400`.
+fn validate_credential_token(tok: &str, field: &'static str) -> Result<()> {
+    if tok.is_empty()
+        || tok.chars().any(|c| c.is_ascii_whitespace())
+        || tok.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(MaskdError::BadRequest {
+            code: "maskd_conflicting_auth",
+            message: format!("malformed credential in {field}"),
+            field_location: Some(field.into()),
+        });
+    }
+    Ok(())
+}
+
+/// Strict percent-decoding for query parameter names/values (rejects invalid `%` escapes and control bytes).
+fn percent_decode_strict(raw: &str, field: &'static str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_conflicting_auth",
+                    message: format!("truncated percent-encoding in {field}"),
+                    field_location: Some(field.into()),
+                });
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    let b = ((h << 4) | l) as u8;
+                    if b < 0x20 || b == 0x7F {
+                        return Err(MaskdError::BadRequest {
+                            code: "maskd_conflicting_auth",
+                            message: format!("control byte in {field}"),
+                            field_location: Some(field.into()),
+                        });
+                    }
+                    out.push(b);
+                    i += 3;
+                }
+                _ => {
+                    return Err(MaskdError::BadRequest {
+                        code: "maskd_conflicting_auth",
+                        message: format!("invalid percent-encoding in {field}"),
+                        field_location: Some(field.into()),
+                    });
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| MaskdError::BadRequest {
+        code: "maskd_conflicting_auth",
+        message: format!("invalid UTF-8 in {field}"),
+        field_location: Some(field.into()),
+    })
+}
+
+fn percent_encode_query_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for b in val.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Extract a Bearer token using RFC 7235 case-insensitive auth scheme parsing.
+fn parse_bearer_header(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some((scheme, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) else {
+        if trimmed.eq_ignore_ascii_case("bearer") {
+            return Err(MaskdError::BadRequest {
+                code: "maskd_conflicting_auth",
+                message: "empty Bearer token in Authorization header".into(),
+                field_location: Some("header:authorization".into()),
+            });
+        }
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(None);
+    }
+    let token = rest.trim();
+    validate_credential_token(token, "header:authorization")?;
+    Ok(Some(token.to_string()))
+}
+
+fn extract_single_auth_header(headers: &HeaderMap, name: &'static str) -> Result<Option<String>> {
+    let all: Vec<_> = headers.get_all(name).iter().collect();
+    if all.len() > 1 {
+        return Err(MaskdError::BadRequest {
+            code: "maskd_conflicting_auth",
+            message: format!("duplicate {name} headers"),
+            field_location: Some(format!("header:{name}")),
+        });
+    }
+    if let Some(val) = all.first() {
+        let s = val.to_str().map_err(|_| MaskdError::BadRequest {
+            code: "maskd_conflicting_auth",
+            message: format!("non-UTF8 {name} header"),
+            field_location: Some(format!("header:{name}")),
+        })?;
+        return Ok(Some(s.to_string()));
+    }
+    Ok(None)
+}
+
+/// Extract upstream API credentials from `Authorization: Bearer ...` (case-insensitive scheme),
+/// `x-api-key`, `x-goog-api-key`, or `?key=...` query parameter (strictly percent-decoded & deduplicated).
+/// Rejects duplicate occurrences of the same auth header or `?key=` parameter with `400`.
 pub fn extract_api_keys(headers: &HeaderMap, query: &str) -> Result<smallvec::SmallVec<[String; 2]>> {
-    let auth_headers: Vec<&str> = headers
-        .get_all(axum::http::header::AUTHORIZATION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
-    if auth_headers.len() > 1 {
-        return Err(MaskdError::BadRequest {
-            code: "maskd_conflicting_auth",
-            message: "duplicate Authorization headers".into(),
-            field_location: Some("header:authorization".into()),
-        });
-    }
+    let auth_hdr = extract_single_auth_header(headers, "authorization")?;
+    let x_api_hdr = extract_single_auth_header(headers, "x-api-key")?;
+    let x_goog_hdr = extract_single_auth_header(headers, "x-goog-api-key")?;
 
-    let x_api_headers: Vec<&str> = headers
-        .get_all("x-api-key")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
-    if x_api_headers.len() > 1 {
-        return Err(MaskdError::BadRequest {
-            code: "maskd_conflicting_auth",
-            message: "duplicate x-api-key headers".into(),
-            field_location: Some("header:x-api-key".into()),
-        });
-    }
-
-    let x_goog_headers: Vec<&str> = headers
-        .get_all("x-goog-api-key")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
-    if x_goog_headers.len() > 1 {
-        return Err(MaskdError::BadRequest {
-            code: "maskd_conflicting_auth",
-            message: "duplicate x-goog-api-key headers".into(),
-            field_location: Some("header:x-goog-api-key".into()),
-        });
-    }
-
-    let bearer = auth_headers.first().and_then(|s| {
-        let s = s.trim();
-        s.strip_prefix("Bearer ")
-            .or_else(|| s.strip_prefix("bearer "))
-            .map(str::trim)
-    });
-    let x_key = x_api_headers.first().map(|s| s.trim());
-    let x_goog = x_goog_headers.first().map(|s| s.trim());
+    let bearer = match auth_hdr.as_deref() {
+        Some(s) => parse_bearer_header(s)?,
+        None => None,
+    };
+    let x_key = match x_api_hdr.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            validate_credential_token(s, "header:x-api-key")?;
+            Some(s.to_string())
+        }
+        _ => None,
+    };
+    let x_goog = match x_goog_hdr.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            validate_credential_token(s, "header:x-goog-api-key")?;
+            Some(s.to_string())
+        }
+        _ => None,
+    };
 
     let mut keys = smallvec::SmallVec::new();
     for cand in [x_key, x_goog, bearer].into_iter().flatten() {
-        if !cand.is_empty() && !keys.iter().any(|k| k == cand) {
-            keys.push(cand.to_string());
+        if !keys.iter().any(|k| k == &cand) {
+            keys.push(cand);
         }
     }
+
     let q_trimmed = query.trim_start_matches('?');
+    let mut query_key_seen = false;
     for pair in q_trimmed.split('&') {
-        if let Some(val) = pair.strip_prefix("key=") {
-            let v = val.trim();
-            if !v.is_empty() && !keys.iter().any(|k| k == v) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        // Only strict-decode the key name if it could be `key` (literal or percent-encoded)
+        let is_key_param = if k_raw == "key" {
+            true
+        } else if k_raw.contains('%') {
+            percent_decode_strict(k_raw, "query:key")? == "key"
+        } else {
+            false
+        };
+        if is_key_param {
+            if query_key_seen {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_conflicting_auth",
+                    message: "duplicate key query parameters".into(),
+                    field_location: Some("query:key".into()),
+                });
+            }
+            query_key_seen = true;
+            let decoded = percent_decode_strict(v_raw.unwrap_or(""), "query:key")?;
+            let v = decoded.trim();
+            validate_credential_token(v, "query:key")?;
+            if !keys.iter().any(|k| k == v) {
                 keys.push(v.to_string());
             }
         }
     }
     Ok(keys)
+}
+
+/// Canonicalize validated auth headers and `?key=` query parameter before forwarding upstream
+/// so upstream receives the exact credential representation inspected by `maskd`.
+pub fn canonicalize_auth_for_upstream(
+    headers: &mut reqwest::header::HeaderMap,
+    query: &str,
+) -> Result<String> {
+    if let Some(auth_val) = headers.get(reqwest::header::AUTHORIZATION)
+        && let Ok(s) = auth_val.to_str()
+        && let Some(token) = parse_bearer_header(s)?
+        && let Ok(hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, hv);
+    }
+    for name in ["x-api-key", "x-goog-api-key"] {
+        if let Some(val) = headers.get(name)
+            && let Ok(s) = val.to_str()
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && let Ok(hv) = reqwest::header::HeaderValue::from_str(trimmed)
+            {
+                headers.insert(name, hv);
+            }
+        }
+    }
+
+    if query.is_empty() {
+        return Ok(String::new());
+    }
+    let q_trimmed = query.trim_start_matches('?');
+    let mut rebuilt = Vec::new();
+    for pair in q_trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        let is_key_param = if k_raw == "key" {
+            true
+        } else if k_raw.contains('%') {
+            percent_decode_strict(k_raw, "query:key")? == "key"
+        } else {
+            false
+        };
+        if is_key_param {
+            let decoded = percent_decode_strict(v_raw.unwrap_or(""), "query:key")?;
+            rebuilt.push(format!("key={}", percent_encode_query_value(decoded.trim())));
+        } else {
+            rebuilt.push(pair.to_string());
+        }
+    }
+    if rebuilt.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("?{}", rebuilt.join("&")))
+    }
 }
 
 /// Convenience helper returning the primary API key if present.

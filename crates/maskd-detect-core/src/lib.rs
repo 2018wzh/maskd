@@ -1,6 +1,6 @@
 //! Shared detection traits, lazy offset-preserving text normalizer, and deterministic span merger.
 
-use maskd_core::{EntityAction, EntityCategory, PolicyConfig, Result, ScanUnit, Span};
+use maskd_core::{EntityAction, EntityCategory, MaskdError, PolicyConfig, Result, ScanUnit, Span};
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,6 +10,23 @@ use tokio::time::Instant;
 pub trait SyncDetector: Send + Sync {
     fn name(&self) -> &'static str;
     fn detect(&self, view: &NormalizedView<'_>, policy: &PolicyConfig) -> Vec<Span>;
+
+    /// Bounded detection that aborts with `PayloadTooLarge` if match count exceeds `max_spans`.
+    fn detect_bounded(
+        &self,
+        view: &NormalizedView<'_>,
+        policy: &PolicyConfig,
+        max_spans: usize,
+    ) -> Result<Vec<Span>> {
+        let spans = self.detect(view, policy);
+        if spans.len() > max_spans {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "detector '{}' exceeded max_detected_spans ({max_spans})",
+                self.name()
+            )));
+        }
+        Ok(spans)
+    }
 }
 
 /// Asynchronous detector backend trait (isolated OPF worker, optional ORT backend, etc.).
@@ -203,31 +220,49 @@ impl SpanMerger {
         let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
         for cand in spans {
             if let Some(last) = merged.last_mut()
-                && cand.start < last.end {
-                    // Overlap detected
-                    if cand.start == last.start && cand.end == last.end {
-                        // Exact same range: keep higher priority/confidence (already in `last` unless equal)
-                        continue;
-                    }
-                    // Containment: prefer outer span if priority >= candidate, or if candidate is strictly higher priority & longer/critical
-                    if cand.end <= last.end {
-                        if cand.priority > last.priority {
-                            // Higher priority inner secret overrides broad outer match
-                            *last = cand;
-                        }
-                        continue;
-                    }
-                    // Partial overlap where cand extends past last.end:
-                    if cand.priority > last.priority {
-                        *last = cand;
-                    }
-                    continue;
+                && cand.start < last.end
+            {
+                // Preserve the full union of overlapping sensitive intervals so no sensitive
+                // bytes covered by a broader span can be left unmasked.
+                let union_end = last.end.max(cand.end);
+                let last_len = last.end - last.start;
+                let cand_len = cand.end - cand.start;
+                let cand_wins_meta = metadata_rank(&cand, cand_len, policy)
+                    > metadata_rank(last, last_len, policy);
+                if cand_wins_meta {
+                    last.category = cand.category;
+                    last.confidence = cand.confidence;
+                    last.priority = cand.priority;
+                    last.engine = cand.engine;
                 }
+                last.end = union_end;
+                continue;
+            }
             merged.push(cand);
         }
 
         merged
     }
+}
+
+fn action_severity(action: EntityAction) -> u8 {
+    match action {
+        EntityAction::Block => 4,
+        EntityAction::Redact => 3,
+        EntityAction::Hash => 2,
+        EntityAction::Pseudonymize => 1,
+        EntityAction::Allow => 0,
+    }
+}
+
+fn metadata_rank(span: &Span, len: usize, policy: &PolicyConfig) -> (u8, u8, u32, usize) {
+    let action = policy
+        .entity_actions
+        .get(&span.category)
+        .copied()
+        .unwrap_or_default();
+    let conf_bits = (span.confidence.clamp(0.0, 1.0) * 10000.0) as u32;
+    (action_severity(action), span.priority as u8, conf_bits, len)
 }
 
 fn meets_min_score(span: &Span, policy: &PolicyConfig) -> bool {
@@ -238,15 +273,97 @@ fn meets_min_score(span: &Span, policy: &PolicyConfig) -> bool {
     }
 }
 
-fn is_allowlisted(slice: &str, _cat: EntityCategory, policy: &PolicyConfig) -> bool {
-    if policy.allowlist.is_empty() {
+fn is_critical_category(cat: EntityCategory) -> bool {
+    matches!(
+        cat,
+        EntityCategory::Secret
+            | EntityCategory::IdCard
+            | EntityCategory::BankCard
+            | EntityCategory::CreditCode
+            | EntityCategory::Passport
+            | EntityCategory::Account
+    )
+}
+
+fn is_allowlisted(slice: &str, cat: EntityCategory, policy: &PolicyConfig) -> bool {
+    if policy.allowlist.is_empty() || is_critical_category(cat) {
+        // Never allowlist Secret or critical credential/identity categories via allowlist entries.
+        // Callers requiring explicit category exemption must set `entity_actions[cat] = allow`.
         return false;
     }
     let lower = slice.to_ascii_lowercase();
-    policy.allowlist.iter().any(|entry| {
-        let e = entry.to_ascii_lowercase();
-        lower == e || lower.ends_with(&format!("@{e}")) || lower.ends_with(&format!(".{e}"))
+    policy.allowlist.iter().any(|raw_entry| {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        // Typed rule format: `<type>:<value>`, e.g. `domain:example.com`, `email:a@b.com`,
+        // `url:https://...`, `path:/tmp/x`, `custom:term`.
+        if let Some((kind, val)) = entry.split_once(':') {
+            let val_lower = val.trim().to_ascii_lowercase();
+            if val_lower.is_empty() {
+                return false;
+            }
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "domain" => matches_domain_rule(&lower, cat, &val_lower),
+                "email" => cat == EntityCategory::Email && lower == val_lower,
+                "url" => cat == EntityCategory::Url && !url_has_credentials(&lower) && lower == val_lower,
+                "ip" => cat == EntityCategory::Ip && lower == val_lower,
+                "path" => cat == EntityCategory::Path && lower == val_lower,
+                "custom" => cat == EntityCategory::Custom && lower == val_lower,
+                "person" => cat == EntityCategory::Person && lower == val_lower,
+                "address" => cat == EntityCategory::Address && lower == val_lower,
+                "phone" => cat == EntityCategory::Phone && lower == val_lower,
+                _ => false,
+            }
+        } else {
+            // Untyped bare entries (legacy default `["example.com", "localhost"]`) are treated
+            // strictly as domain rules and ONLY apply to Email / non-credential Url / localhost Ip.
+            let e = entry.to_ascii_lowercase();
+            matches_domain_rule(&lower, cat, &e)
+        }
     })
+}
+
+fn url_has_credentials(url_lower: &str) -> bool {
+    let after_scheme = url_lower
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url_lower);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+        || url_lower.contains("token=")
+        || url_lower.contains("secret=")
+        || url_lower.contains("sig=")
+        || url_lower.contains("password=")
+        || url_lower.contains("passwd=")
+        || url_lower.contains("api_key=")
+        || url_lower.contains("apikey=")
+}
+
+fn matches_domain_rule(slice_lower: &str, cat: EntityCategory, domain: &str) -> bool {
+    match cat {
+        EntityCategory::Email => {
+            let Some((_, host)) = slice_lower.rsplit_once('@') else {
+                return false;
+            };
+            host == domain || host.ends_with(&format!(".{domain}"))
+        }
+        EntityCategory::Url => {
+            if url_has_credentials(slice_lower) {
+                return false;
+            }
+            let after_scheme = slice_lower
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(slice_lower);
+            let host_port = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            let host = host_port.split(':').next().unwrap_or("");
+            host == domain || host.ends_with(&format!(".{domain}"))
+        }
+        EntityCategory::Ip => slice_lower == domain,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +411,63 @@ mod tests {
         ];
         let out = SpanMerger::merge_and_filter(text, spans, &policy);
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].category, EntityCategory::Secret);
+    }
+
+    #[test]
+    fn domain_allowlist_never_discards_secret_uris() {
+        let text = "postgres://admin:superpass@example.com/prod alice@example.com";
+        let policy = PolicyConfig::default();
+        let spans = vec![
+            Span {
+                start: 0,
+                end: 43,
+                category: EntityCategory::Secret,
+                confidence: 0.99,
+                priority: DetectorPriority::Secret,
+                engine: DetectorEngine::CommonRules,
+            },
+            Span {
+                start: 44,
+                end: 61,
+                category: EntityCategory::Email,
+                confidence: 0.98,
+                priority: DetectorPriority::ValidatedRule,
+                engine: DetectorEngine::CommonRules,
+            },
+        ];
+        let out = SpanMerger::merge_and_filter(text, spans, &policy);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].category, EntityCategory::Secret);
+        assert_eq!(&text[out[0].start..out[0].end], "postgres://admin:superpass@example.com/prod");
+    }
+
+    #[test]
+    fn overlap_merger_preserves_full_union_of_sensitive_bytes() {
+        let text = "prefix_sk-proj-secret123456_suffix";
+        let policy = PolicyConfig::default();
+        let spans = vec![
+            Span {
+                start: 0,
+                end: text.len(),
+                category: EntityCategory::Url,
+                confidence: 0.90,
+                priority: DetectorPriority::ValidatedRule,
+                engine: DetectorEngine::CommonRules,
+            },
+            Span {
+                start: 7,
+                end: 27,
+                category: EntityCategory::Secret,
+                confidence: 0.99,
+                priority: DetectorPriority::Secret,
+                engine: DetectorEngine::Secrets,
+            },
+        ];
+        let out = SpanMerger::merge_and_filter(text, spans, &policy);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start, 0);
+        assert_eq!(out[0].end, text.len());
         assert_eq!(out[0].category, EntityCategory::Secret);
     }
 }

@@ -6,8 +6,10 @@ use crate::splicer::{
 use crate::sse::{format_sse_item, IncrementalSseParser, SseItem};
 use crate::{DirectSpanTarget, ExtractedRequest, NestedJsonTarget, RewritePlan};
 use bytes::Bytes;
-use maskd_core::{CoverageReport, CoverageStatus, Result, ScanUnit, ToolArgsRestoreMode};
-use maskd_vault::{AuthorizedRestoreMap, RestoreChannelMode, StreamRestorer};
+use maskd_core::{
+    CoverageReport, CoverageStatus, MaskdError, Result, ScanUnit, ToolArgsRestoreMode,
+};
+use maskd_vault::{AuthorizedRestoreMap, RestoreCapability, RestoreChannelMode, StreamRestorer};
 use std::collections::HashMap;
 
 pub struct OpenAiChatAdapter;
@@ -223,11 +225,15 @@ impl OpenAiChatAdapter {
 
 fn restore_tool_args_json(raw_args: &str, map: &AuthorizedRestoreMap) -> Result<String> {
     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw_args) {
-        map.restore_json_value(&mut parsed)?;
+        map.restore_json_value_with_cap(&mut parsed, RestoreCapability::ExecutableTool)?;
         serde_json::to_string(&parsed)
             .map_err(|e| maskd_core::MaskdError::Internal(format!("encode tool args: {e}")))
     } else {
-        map.restore_whole_str(raw_args, RestoreChannelMode::JsonStringContent)
+        map.restore_whole_str_with_cap(
+            raw_args,
+            RestoreChannelMode::JsonStringContent,
+            RestoreCapability::ExecutableTool,
+        )
     }
 }
 
@@ -236,6 +242,8 @@ pub struct OpenAiChatSseRestorer {
     parser: IncrementalSseParser,
     map: AuthorizedRestoreMap,
     tool_mode: ToolArgsRestoreMode,
+    max_channels: usize,
+    max_buffer_bytes: usize,
     content_restorers: HashMap<usize, StreamRestorer>,
     reasoning_restorers: HashMap<(usize, &'static str), StreamRestorer>,
     tool_stream_restorers: HashMap<(usize, usize), StreamRestorer>,
@@ -245,10 +253,21 @@ pub struct OpenAiChatSseRestorer {
 
 impl OpenAiChatSseRestorer {
     pub fn new(map: AuthorizedRestoreMap, tool_mode: ToolArgsRestoreMode) -> Self {
+        Self::with_limits(map, tool_mode, 1024 * 1024, 256)
+    }
+
+    pub fn with_limits(
+        map: AuthorizedRestoreMap,
+        tool_mode: ToolArgsRestoreMode,
+        max_event_bytes: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
-            parser: IncrementalSseParser::new(),
+            parser: IncrementalSseParser::with_max_bytes(max_event_bytes),
             map,
             tool_mode,
+            max_channels: max_channels.max(1),
+            max_buffer_bytes: max_event_bytes.max(1024),
             content_restorers: HashMap::new(),
             reasoning_restorers: HashMap::new(),
             tool_stream_restorers: HashMap::new(),
@@ -257,13 +276,25 @@ impl OpenAiChatSseRestorer {
         }
     }
 
+    fn total_channels(&self) -> usize {
+        self.content_restorers.len()
+            + self.reasoning_restorers.len()
+            + self.tool_stream_restorers.len()
+            + self.tool_buffers.len()
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        let tool_buf: usize = self.tool_buffers.values().map(String::len).sum();
+        self.parser.buffered_bytes() + tool_buf + self.total_channels().saturating_mul(256)
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
-        let items = self.parser.push(chunk);
+        let items = self.parser.push(chunk)?;
         self.process_items(items)
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        let items = self.parser.finish();
+        let items = self.parser.finish()?;
         let mut out = self.process_items(items)?;
         // Drain any trailing holdbacks before stream end
         let mut flushed_text = String::new();
@@ -347,6 +378,14 @@ impl OpenAiChatSseRestorer {
 
                             if let Some(delta) = ch.get_mut("delta") {
                                 if let Some(txt) = delta.get("content").and_then(|v| v.as_str()) {
+                                    if !self.content_restorers.contains_key(&c_idx)
+                                        && self.total_channels() >= self.max_channels
+                                    {
+                                        return Err(MaskdError::PayloadTooLarge(format!(
+                                            "chat stream channel count exceeds limit {}",
+                                            self.max_channels
+                                        )));
+                                    }
                                     let restorer = self.content_restorers.entry(c_idx).or_insert_with(|| {
                                         StreamRestorer::new(self.map.clone(), RestoreChannelMode::PlainText)
                                     });
@@ -360,6 +399,14 @@ impl OpenAiChatSseRestorer {
                                 }
                                 for field in ["reasoning_content", "reasoning"] {
                                     if let Some(rtxt) = delta.get(field).and_then(|v| v.as_str()) {
+                                        if !self.reasoning_restorers.contains_key(&(c_idx, field))
+                                            && self.total_channels() >= self.max_channels
+                                        {
+                                            return Err(MaskdError::PayloadTooLarge(format!(
+                                                "chat stream channel count exceeds limit {}",
+                                                self.max_channels
+                                            )));
+                                        }
                                         let restorer = self
                                             .reasoning_restorers
                                             .entry((c_idx, field))
@@ -384,13 +431,22 @@ impl OpenAiChatSseRestorer {
                                         if let Some(args) = tc.get("function").and_then(|f| f.get("arguments")).and_then(|a| a.as_str()) {
                                             match self.tool_mode {
                                                 ToolArgsRestoreMode::StreamingEscape => {
+                                                    if !self.tool_stream_restorers.contains_key(&(c_idx, tc_idx))
+                                                        && self.total_channels() >= self.max_channels
+                                                    {
+                                                        return Err(MaskdError::PayloadTooLarge(format!(
+                                                            "chat stream channel count exceeds limit {}",
+                                                            self.max_channels
+                                                        )));
+                                                    }
                                                     let r = self
                                                         .tool_stream_restorers
                                                         .entry((c_idx, tc_idx))
                                                         .or_insert_with(|| {
-                                                            StreamRestorer::new(
+                                                            StreamRestorer::new_with_capability(
                                                                 self.map.clone(),
                                                                 RestoreChannelMode::JsonStringContent,
+                                                                RestoreCapability::ExecutableTool,
                                                             )
                                                         });
                                                     let mut b = r.push_bytes(args.as_bytes())?;
@@ -402,6 +458,24 @@ impl OpenAiChatSseRestorer {
                                                     );
                                                 }
                                                 ToolArgsRestoreMode::BufferedValidate => {
+                                                    if !self.tool_buffers.contains_key(&(c_idx, tc_idx))
+                                                        && self.total_channels() >= self.max_channels
+                                                    {
+                                                        return Err(MaskdError::PayloadTooLarge(format!(
+                                                            "chat stream channel count exceeds limit {}",
+                                                            self.max_channels
+                                                        )));
+                                                    }
+                                                    let cur_bytes: usize =
+                                                        self.tool_buffers.values().map(String::len).sum();
+                                                    if cur_bytes.saturating_add(args.len())
+                                                        > self.max_buffer_bytes
+                                                    {
+                                                        return Err(MaskdError::PayloadTooLarge(format!(
+                                                            "chat stream tool args buffer exceeds limit {} bytes",
+                                                            self.max_buffer_bytes
+                                                        )));
+                                                    }
                                                     self.tool_buffers
                                                         .entry((c_idx, tc_idx))
                                                         .or_default()

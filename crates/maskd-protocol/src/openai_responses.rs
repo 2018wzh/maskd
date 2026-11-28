@@ -5,7 +5,7 @@ use crate::sse::{format_sse_item, IncrementalSseParser, SseItem};
 use crate::{DirectSpanTarget, ExtractedRequest, NestedJsonTarget, RewritePlan};
 use bytes::Bytes;
 use maskd_core::{CoverageReport, CoverageStatus, MaskdError, Result, ScanUnit, ToolArgsRestoreMode};
-use maskd_vault::{AuthorizedRestoreMap, RestoreChannelMode, StreamRestorer};
+use maskd_vault::{AuthorizedRestoreMap, RestoreCapability, RestoreChannelMode, StreamRestorer};
 use std::collections::HashMap;
 
 pub struct OpenAiResponsesAdapter;
@@ -247,7 +247,11 @@ pub fn restore_response_object(
                 }
                 "function_call" => {
                     if let Some(args) = item.get("arguments").and_then(|v| v.as_str()) {
-                        let r = restore_json_or_content(args, map)?;
+                        let r = restore_json_or_content_with_cap(
+                            args,
+                            map,
+                            RestoreCapability::ExecutableTool,
+                        )?;
                         item["arguments"] = serde_json::Value::String(r);
                     }
                 }
@@ -255,13 +259,24 @@ pub fn restore_response_object(
                     if let Some(inp) = item.get("input").and_then(|v| v.as_str()) {
                         let r = if inp.trim_start().starts_with('{') {
                             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(inp) {
-                                map.restore_json_value(&mut parsed)?;
+                                map.restore_json_value_with_cap(
+                                    &mut parsed,
+                                    RestoreCapability::ExecutableTool,
+                                )?;
                                 parsed.to_string()
                             } else {
-                                map.restore_whole_str(inp, RestoreChannelMode::PlainText)?
+                                map.restore_whole_str_with_cap(
+                                    inp,
+                                    RestoreChannelMode::PlainText,
+                                    RestoreCapability::ExecutableTool,
+                                )?
                             }
                         } else {
-                            map.restore_whole_str(inp, RestoreChannelMode::PlainText)?
+                            map.restore_whole_str_with_cap(
+                                inp,
+                                RestoreChannelMode::PlainText,
+                                RestoreCapability::ExecutableTool,
+                            )?
                         };
                         item["input"] = serde_json::Value::String(r);
                     }
@@ -272,14 +287,22 @@ pub fn restore_response_object(
                             if let Some(cmds) = action.get_mut(arr_key).and_then(|c| c.as_array_mut()) {
                                 for cmd in cmds.iter_mut() {
                                     if let Some(s) = cmd.as_str() {
-                                        let r = map.restore_whole_str(s, RestoreChannelMode::PlainText)?;
+                                        let r = map.restore_whole_str_with_cap(
+                                            s,
+                                            RestoreChannelMode::PlainText,
+                                            RestoreCapability::ExecutableShell,
+                                        )?;
                                         *cmd = serde_json::Value::String(r);
                                     }
                                 }
                             }
                         }
                         if let Some(wd) = action.get("working_directory").and_then(|v| v.as_str()) {
-                            let r = map.restore_whole_str(wd, RestoreChannelMode::PlainText)?;
+                            let r = map.restore_whole_str_with_cap(
+                                wd,
+                                RestoreChannelMode::PlainText,
+                                RestoreCapability::ExecutableShell,
+                            )?;
                             action["working_directory"] = serde_json::Value::String(r);
                         }
                     }
@@ -307,12 +330,16 @@ pub fn restore_response_object(
     Ok(())
 }
 
-fn restore_json_or_content(raw: &str, map: &AuthorizedRestoreMap) -> Result<String> {
+fn restore_json_or_content_with_cap(
+    raw: &str,
+    map: &AuthorizedRestoreMap,
+    cap: RestoreCapability,
+) -> Result<String> {
     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-        map.restore_json_value(&mut parsed)?;
+        map.restore_json_value_with_cap(&mut parsed, cap)?;
         Ok(parsed.to_string())
     } else {
-        map.restore_whole_str(raw, RestoreChannelMode::JsonStringContent)
+        map.restore_whole_str_with_cap(raw, RestoreChannelMode::JsonStringContent, cap)
     }
 }
 
@@ -321,36 +348,68 @@ pub struct OpenAiResponsesSseRestorer {
     parser: IncrementalSseParser,
     map: AuthorizedRestoreMap,
     tool_mode: ToolArgsRestoreMode,
+    max_channels: usize,
+    max_buffer_bytes: usize,
     text_restorers: HashMap<(String, usize), StreamRestorer>,
     args_restorers: HashMap<String, StreamRestorer>,
     args_buffers: HashMap<String, String>,
     custom_input_restorers: HashMap<String, StreamRestorer>,
     aux_restorers: HashMap<(&'static str, String, usize), StreamRestorer>,
     pub observed_response_id: Option<String>,
+    pending_response_id: Option<String>,
 }
 
 impl OpenAiResponsesSseRestorer {
     pub fn new(map: AuthorizedRestoreMap, tool_mode: ToolArgsRestoreMode) -> Self {
+        Self::with_limits(map, tool_mode, 1024 * 1024, 256)
+    }
+
+    pub fn with_limits(
+        map: AuthorizedRestoreMap,
+        tool_mode: ToolArgsRestoreMode,
+        max_event_bytes: usize,
+        max_channels: usize,
+    ) -> Self {
         Self {
-            parser: IncrementalSseParser::new(),
+            parser: IncrementalSseParser::with_max_bytes(max_event_bytes),
             map,
             tool_mode,
+            max_channels: max_channels.max(1),
+            max_buffer_bytes: max_event_bytes.max(1024),
             text_restorers: HashMap::new(),
             args_restorers: HashMap::new(),
             args_buffers: HashMap::new(),
             custom_input_restorers: HashMap::new(),
             aux_restorers: HashMap::new(),
             observed_response_id: None,
+            pending_response_id: None,
         }
     }
 
+    fn total_channels(&self) -> usize {
+        self.text_restorers.len()
+            + self.args_restorers.len()
+            + self.args_buffers.len()
+            + self.custom_input_restorers.len()
+            + self.aux_restorers.len()
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        let args_buf: usize = self.args_buffers.values().map(String::len).sum();
+        self.parser.buffered_bytes() + args_buf + self.total_channels().saturating_mul(256)
+    }
+
+    pub fn take_uncommitted_response_id(&mut self) -> Option<String> {
+        self.pending_response_id.take()
+    }
+
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
-        let items = self.parser.push(chunk);
+        let items = self.parser.push(chunk)?;
         self.process_items(items)
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        let items = self.parser.finish();
+        let items = self.parser.finish()?;
         self.process_items(items)
     }
 
@@ -406,9 +465,16 @@ impl OpenAiResponsesSseRestorer {
         idx: usize,
         delta: &str,
     ) -> Result<String> {
+        let key = (kind, item_id, idx);
+        if !self.aux_restorers.contains_key(&key) && self.total_channels() >= self.max_channels {
+            return Err(MaskdError::PayloadTooLarge(format!(
+                "responses stream channel count exceeds limit {}",
+                self.max_channels
+            )));
+        }
         let r = self
             .aux_restorers
-            .entry((kind, item_id, idx))
+            .entry(key)
             .or_insert_with(|| StreamRestorer::new(self.map.clone(), RestoreChannelMode::PlainText));
         let b = r.push_bytes(delta.as_bytes())?;
         Ok(String::from_utf8_lossy(&b).into_owned())
@@ -469,8 +535,10 @@ impl OpenAiResponsesSseRestorer {
             .get("response")
             .and_then(|r| r.get("id"))
             .and_then(|v| v.as_str())
+            && self.observed_response_id.as_deref() != Some(rid)
         {
             self.observed_response_id = Some(rid.to_string());
+            self.pending_response_id = Some(rid.to_string());
         }
 
         if self.map.is_empty() {
@@ -486,9 +554,18 @@ impl OpenAiResponsesSseRestorer {
                     .to_string();
                 let c_idx = val.get("content_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                    let key = (item_id, c_idx);
+                    if !self.text_restorers.contains_key(&key)
+                        && self.total_channels() >= self.max_channels
+                    {
+                        return Err(MaskdError::PayloadTooLarge(format!(
+                            "responses stream channel count exceeds limit {}",
+                            self.max_channels
+                        )));
+                    }
                     let r = self
                         .text_restorers
-                        .entry((item_id, c_idx))
+                        .entry(key)
                         .or_insert_with(|| {
                             StreamRestorer::new(self.map.clone(), RestoreChannelMode::PlainText)
                         });
@@ -586,10 +663,19 @@ impl OpenAiResponsesSseRestorer {
                 if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
                     match self.tool_mode {
                         ToolArgsRestoreMode::StreamingEscape => {
+                            if !self.args_restorers.contains_key(&item_id)
+                                && self.total_channels() >= self.max_channels
+                            {
+                                return Err(MaskdError::PayloadTooLarge(format!(
+                                    "responses stream channel count exceeds limit {}",
+                                    self.max_channels
+                                )));
+                            }
                             let r = self.args_restorers.entry(item_id).or_insert_with(|| {
-                                StreamRestorer::new(
+                                StreamRestorer::new_with_capability(
                                     self.map.clone(),
                                     RestoreChannelMode::JsonStringContent,
+                                    RestoreCapability::ExecutableTool,
                                 )
                             });
                             let b = r.push_bytes(d.as_bytes())?;
@@ -598,6 +684,22 @@ impl OpenAiResponsesSseRestorer {
                             );
                         }
                         ToolArgsRestoreMode::BufferedValidate => {
+                            if !self.args_buffers.contains_key(&item_id)
+                                && self.total_channels() >= self.max_channels
+                            {
+                                return Err(MaskdError::PayloadTooLarge(format!(
+                                    "responses stream channel count exceeds limit {}",
+                                    self.max_channels
+                                )));
+                            }
+                            let cur_bytes: usize =
+                                self.args_buffers.values().map(String::len).sum();
+                            if cur_bytes.saturating_add(d.len()) > self.max_buffer_bytes {
+                                return Err(MaskdError::PayloadTooLarge(format!(
+                                    "responses stream args buffer exceeds limit {} bytes",
+                                    self.max_buffer_bytes
+                                )));
+                            }
                             self.args_buffers.entry(item_id).or_default().push_str(d);
                             val["delta"] = serde_json::Value::String(String::new());
                         }
@@ -627,7 +729,11 @@ impl OpenAiResponsesSseRestorer {
                     }
                 }
                 if let Some(buf) = self.args_buffers.remove(&item_id) {
-                    let restored_buf = restore_json_or_content(&buf, &self.map)?;
+                    let restored_buf = restore_json_or_content_with_cap(
+                        &buf,
+                        &self.map,
+                        RestoreCapability::ExecutableTool,
+                    )?;
                     let flush = serde_json::json!({
                         "type": "response.function_call_arguments.delta",
                         "item_id": item_id,
@@ -641,7 +747,11 @@ impl OpenAiResponsesSseRestorer {
                     }));
                     val["arguments"] = serde_json::Value::String(restored_buf);
                 } else if let Some(args) = val.get("arguments").and_then(|v| v.as_str()) {
-                    let r = restore_json_or_content(args, &self.map)?;
+                    let r = restore_json_or_content_with_cap(
+                        args,
+                        &self.map,
+                        RestoreCapability::ExecutableTool,
+                    )?;
                     val["arguments"] = serde_json::Value::String(r);
                 }
             }
@@ -652,11 +762,23 @@ impl OpenAiResponsesSseRestorer {
                     .unwrap_or("ctc0")
                     .to_string();
                 if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                    if !self.custom_input_restorers.contains_key(&item_id)
+                        && self.total_channels() >= self.max_channels
+                    {
+                        return Err(MaskdError::PayloadTooLarge(format!(
+                            "responses stream channel count exceeds limit {}",
+                            self.max_channels
+                        )));
+                    }
                     let r = self
                         .custom_input_restorers
                         .entry(item_id)
                         .or_insert_with(|| {
-                            StreamRestorer::new(self.map.clone(), RestoreChannelMode::PlainText)
+                            StreamRestorer::new_with_capability(
+                                self.map.clone(),
+                                RestoreChannelMode::PlainText,
+                                RestoreCapability::ExecutableTool,
+                            )
                         });
                     let b = r.push_bytes(d.as_bytes())?;
                     val["delta"] =
@@ -686,7 +808,11 @@ impl OpenAiResponsesSseRestorer {
                     }
                 }
                 if let Some(inp) = val.get("input").and_then(|v| v.as_str()) {
-                    let r = self.map.restore_whole_str(inp, RestoreChannelMode::PlainText)?;
+                    let r = self.map.restore_whole_str_with_cap(
+                        inp,
+                        RestoreChannelMode::PlainText,
+                        RestoreCapability::ExecutableTool,
+                    )?;
                     val["input"] = serde_json::Value::String(r);
                 }
             }

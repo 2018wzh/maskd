@@ -1,5 +1,9 @@
 //! WHATWG-compliant incremental SSE parser supporting CRLF/CR/LF, BOM, multi-line `data:`,
-//! comments/heartbeats, and arbitrary byte-level chunk splits.
+//! comments/heartbeats, and arbitrary byte-level chunk splits, with strict memory bounds.
+
+use maskd_core::{MaskdError, Result};
+
+const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseItem {
@@ -17,27 +21,46 @@ pub struct IncrementalSseParser {
     saw_bom: bool,
     cur_event: Option<String>,
     cur_data: Vec<String>,
+    cur_data_bytes: usize,
     cur_id: Option<String>,
     cur_retry: Option<String>,
     has_fields: bool,
+    max_event_bytes: usize,
 }
 
 impl IncrementalSseParser {
     pub fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_SSE_EVENT_BYTES)
+    }
+
+    pub fn with_max_bytes(max_event_bytes: usize) -> Self {
         Self {
             buf: Vec::with_capacity(4096),
             saw_bom: false,
             cur_event: None,
             cur_data: Vec::new(),
+            cur_data_bytes: 0,
             cur_id: None,
             cur_retry: None,
             has_fields: false,
+            max_event_bytes: max_event_bytes.max(1024),
         }
     }
 
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len().saturating_add(self.cur_data_bytes)
+    }
+
     /// Push arbitrary incoming bytes; returns all complete SSE events/comments ready now.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<SseItem> {
+    /// Fails closed with `PayloadTooLarge` if buffered line/event bytes exceed `max_event_bytes`.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseItem>> {
         if !chunk.is_empty() {
+            if self.buf.len().saturating_add(chunk.len()) > self.max_event_bytes {
+                return Err(MaskdError::PayloadTooLarge(format!(
+                    "SSE line buffer exceeded max_sse_event_bytes ({})",
+                    self.max_event_bytes
+                )));
+            }
             self.buf.extend_from_slice(chunk);
             if !self.saw_bom {
                 if self.buf.len() >= 3 {
@@ -46,7 +69,7 @@ impl IncrementalSseParser {
                         self.buf.drain(0..3);
                     }
                 } else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
             }
         }
@@ -56,13 +79,13 @@ impl IncrementalSseParser {
             let line_bytes = self.buf[..line_end].to_vec();
             self.buf.drain(..line_end + delim_len);
             let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut items);
+            self.process_line(&line, &mut items)?;
         }
-        items
+        Ok(items)
     }
 
     /// Flush any trailing line / event on EOF.
-    pub fn finish(&mut self) -> Vec<SseItem> {
+    pub fn finish(&mut self) -> Result<Vec<SseItem>> {
         let mut items = Vec::new();
         if !self.buf.is_empty() {
             if !self.saw_bom && self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -71,25 +94,25 @@ impl IncrementalSseParser {
             if !self.buf.is_empty() {
                 let line = String::from_utf8_lossy(&self.buf).into_owned();
                 self.buf.clear();
-                self.process_line(&line, &mut items);
+                self.process_line(&line, &mut items)?;
             }
         }
         if self.has_fields {
             self.dispatch(&mut items);
         }
-        items
+        Ok(items)
     }
 
-    fn process_line(&mut self, line: &str, items: &mut Vec<SseItem>) {
+    fn process_line(&mut self, line: &str, items: &mut Vec<SseItem>) -> Result<()> {
         if line.is_empty() {
             if self.has_fields {
                 self.dispatch(items);
             }
-            return;
+            return Ok(());
         }
         if let Some(comment) = line.strip_prefix(':') {
             items.push(SseItem::Comment(comment.to_string()));
-            return;
+            return Ok(());
         }
         self.has_fields = true;
         let (field, val) = match line.find(':') {
@@ -106,7 +129,17 @@ impl IncrementalSseParser {
 
         match field {
             "event" => self.cur_event = Some(val.to_string()),
-            "data" => self.cur_data.push(val.to_string()),
+            "data" => {
+                let next_bytes = self.cur_data_bytes.saturating_add(val.len()).saturating_add(1);
+                if next_bytes > self.max_event_bytes {
+                    return Err(MaskdError::PayloadTooLarge(format!(
+                        "SSE event data exceeded max_sse_event_bytes ({})",
+                        self.max_event_bytes
+                    )));
+                }
+                self.cur_data_bytes = next_bytes;
+                self.cur_data.push(val.to_string());
+            }
             "id" => {
                 if !val.contains('\0') {
                     self.cur_id = Some(val.to_string());
@@ -115,6 +148,7 @@ impl IncrementalSseParser {
             "retry" => self.cur_retry = Some(val.to_string()),
             _ => {}
         }
+        Ok(())
     }
 
     fn dispatch(&mut self, items: &mut Vec<SseItem>) {
@@ -123,6 +157,7 @@ impl IncrementalSseParser {
         let id = self.cur_id.take();
         let retry = self.cur_retry.take();
         self.cur_data.clear();
+        self.cur_data_bytes = 0;
         self.has_fields = false;
         items.push(SseItem::Event {
             event: ev,
@@ -211,9 +246,9 @@ mod tests {
         let mut p = IncrementalSseParser::new();
         let mut items = Vec::new();
         for b in raw.chunks(1) {
-            items.extend(p.push(b));
+            items.extend(p.push(b).unwrap());
         }
-        items.extend(p.finish());
+        items.extend(p.finish().unwrap());
         assert_eq!(items.len(), 3);
         assert!(matches!(&items[0], SseItem::Comment(_)));
         assert_eq!(

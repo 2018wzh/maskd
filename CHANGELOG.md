@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-28
+
+### Security
+- **Executable Tool & Shell Restoration Isolation (BREAKING DEFAULT)**: Added `privacy.executable_restore` (defaulting to `deny_all`), `executable_restore_categories`, `allow_shell_restore`, and `max_executable_uses_per_alias` so observed aliases are no longer re-hydrated into upstream-authored executable tool or shell call arguments unless explicitly authorized.
+- **Fail-Closed Signed Thinking Replay & Anthropic `/data` Scope**: Tightened Anthropic `/data` exclusion strictly to `redacted_thinking` blocks so `tool_use.input.data` is always scanned; canonicalized all fields of signed thinking blocks (`thinking` / `thoughtSignature`) and failed closed (`422 RewriteConflict`) on unrecognized, unlocated, or tampered signed blocks.
+- **Strict Transport & Bootstrap Enforcement in `serve` Mode (BREAKING DEFAULT)**: Refused non-loopback `serve` proxy/admin binds without native Rustls TLS (`tls_cert_file` / `tls_key_file`) or explicit `allow_insecure_http_behind_trusted_edge: true`; removed all default `"maskd-admin"` and `"maskd-change-me"` credential fallbacks and enforced high-entropy bootstrap passwords (`>=16` chars).
+- **PostgreSQL Rustls TLS & Least-Privilege Compose Deployment**: Implemented native Rustls TLS for PostgreSQL (`postgres_tls_mode: verify_full` default, refusing `disable` on non-loopback hosts), added `postgres_url_env`, isolated Compose PostgreSQL on an `internal: true` network with SSL and a least-privilege `maskd_app` role (`deploy/postgres-init.sh`).
+- **Durable Versioned KEK Keyring & Transactional DEK Rewrapping**: Persisted rotated KEKs atomically (`session.keyring_file`, `0600` on Unix) with reload verification before activation and transactionally rewrapped all active session DEKs in SQLite/PostgreSQL.
+- **Admin Auth, Session Revocation & Config Redaction**: Added bounded per-IP login rate limiting, per-account exponential backoff, off-thread `spawn_blocking` Argon2id concurrency control, and login Prometheus metrics; enforced server-side session revocation on logout, password change, role change, and account disablement; restricted `GET /admin/v1/config/revisions` to `admin` and redacted embedded URL credentials before persistence and display.
+- **Protocol, Auth, Passthrough & Utility API Hardening**:
+  - Enforced strict `#[serde(deny_unknown_fields)]` schemas and canonical serialization for WebSocket control frames (`ping`, `pong`, `response.cancel`).
+  - Restricted `passthrough_paths` strictly to bodyless `GET`/`HEAD` requests with `/` segment boundaries.
+  - Added RFC 7235 case-insensitive `Bearer` parsing, strict percent-decoded deduplicated `?key=` handling, and canonical upstream credential forwarding.
+  - Enforced verified signed headers or enabled Key Selectors on `/v1/{detect,mask,unmask}` in `serve` mode regardless of `privacy.selection`, and rejected request-body overrides of authenticated policies or signed session bindings (`403`).
+- **Detection, Cache, Memory Budget & Quota Hardening**:
+  - Enforced `max_decoded_text_bytes`, `max_detected_spans`, and request `MemoryPermit` accounting across all deterministic detectors and pipelines; preserved full overlapping span unions in `SpanMerger`; prevented allowlists from ever discarding `Secret` or critical PII categories; isolated OPF `window_cache` and `rule_cache` by tenant `isolation_domain`.
+  - Enforced `resp_budget`, bounded SSE/JSON-array parsers (`max_sse_event_bytes`, `max_stream_channels`), and response-wide restored byte limits; persisted streaming lineage/continuation/signed-block state before emitting client-visible frames; protected upstream object IDs against cross-session collisions; rejected duplicate active WS `stream_id`s with exact permit cleanup; enforced session idle/absolute expiry on commits and every WS turn; replaced daily token quotas with atomic transactional reserve/reconcile across HTTP, WS, and utility endpoints.
+- **CI & Release Supply-Chain Hardening**: Scoped workflow permissions to `contents: read` (write only on `publish-release`), disabled checkout credential persistence (`persist-credentials: false`), pinned third-party GitHub Actions to full 40-character commit SHAs, switched `wasm-bindgen-cli` / `dioxus-cli` installs to locked crates.io builds, and added optional SHA-256 verification in `scripts/build-ui.sh`.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

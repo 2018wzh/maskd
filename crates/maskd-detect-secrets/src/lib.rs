@@ -3,7 +3,7 @@
 //! Stage 2: Non-backtracking DFA regexes + context-gated Shannon entropy verifier.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, PolicyConfig, Span};
+use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, MaskdError, PolicyConfig, Result, Span};
 use maskd_detect_core::{NormalizedView, SyncDetector};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -142,45 +142,70 @@ impl SyncDetector for SecretsDetector {
     }
 
     fn detect(&self, view: &NormalizedView<'_>, policy: &PolicyConfig) -> Vec<Span> {
+        self.detect_bounded(view, policy, usize::MAX).unwrap_or_default()
+    }
+
+    fn detect_bounded(
+        &self,
+        view: &NormalizedView<'_>,
+        policy: &PolicyConfig,
+        max_spans: usize,
+    ) -> Result<Vec<Span>> {
         if !policy.enable_secrets {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let s = view.as_str();
         let tbl = tables();
 
         // Fast-Reject: single AC pass over normalized bytes
         if tbl.prefilter.find(s.as_bytes()).is_none() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let mut out = Vec::new();
+        let push_span = |out: &mut Vec<Span>, sp: Span| -> Result<()> {
+            if out.len() >= max_spans {
+                return Err(MaskdError::PayloadTooLarge(format!(
+                    "secrets detector exceeded max_detected_spans ({max_spans})"
+                )));
+            }
+            out.push(sp);
+            Ok(())
+        };
 
         for (name, re) in &tbl.patterns {
             if *name == "bearer_token" {
                 for caps in re.captures_iter(s) {
                     if let Some(m) = caps.get(1)
-                        && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                            out.push(Span {
+                        && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+                    {
+                        push_span(
+                            &mut out,
+                            Span {
                                 start: rs,
                                 end: re_end,
                                 category: EntityCategory::Secret,
                                 confidence: 0.98,
                                 priority: DetectorPriority::Secret,
                                 engine: DetectorEngine::Secrets,
-                            });
-                        }
+                            },
+                        )?;
+                    }
                 }
             } else {
                 for m in re.find_iter(s) {
                     if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                        out.push(Span {
-                            start: rs,
-                            end: re_end,
-                            category: EntityCategory::Secret,
-                            confidence: 0.99,
-                            priority: DetectorPriority::Secret,
-                            engine: DetectorEngine::Secrets,
-                        });
+                        push_span(
+                            &mut out,
+                            Span {
+                                start: rs,
+                                end: re_end,
+                                category: EntityCategory::Secret,
+                                confidence: 0.99,
+                                priority: DetectorPriority::Secret,
+                                engine: DetectorEngine::Secrets,
+                            },
+                        )?;
                     }
                 }
             }
@@ -190,21 +215,26 @@ impl SyncDetector for SecretsDetector {
         for caps in tbl.assign_context_re.captures_iter(s) {
             if let Some(val) = caps.get(1) {
                 let raw_val = val.as_str();
-                if shannon_entropy(raw_val.as_bytes()) >= 3.4 && !looks_like_placeholder(raw_val)
-                    && let Some((rs, re_end)) = view.map_range(val.start(), val.end()) {
-                        out.push(Span {
+                if shannon_entropy(raw_val.as_bytes()) >= 3.4
+                    && !looks_like_placeholder(raw_val)
+                    && let Some((rs, re_end)) = view.map_range(val.start(), val.end())
+                {
+                    push_span(
+                        &mut out,
+                        Span {
                             start: rs,
                             end: re_end,
                             category: EntityCategory::Secret,
                             confidence: 0.92,
                             priority: DetectorPriority::Secret,
                             engine: DetectorEngine::Secrets,
-                        });
-                    }
+                        },
+                    )?;
+                }
             }
         }
 
-        out
+        Ok(out)
     }
 }
 

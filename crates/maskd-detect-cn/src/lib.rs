@@ -6,7 +6,7 @@
 //! - CN License Plate (regular + 8-char NEV)
 //! - CN Passport / HK-MO-TW Permit (context-gated)
 
-use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, PolicyConfig, Span};
+use maskd_core::{DetectorEngine, DetectorPriority, EntityCategory, MaskdError, PolicyConfig, Result, Span};
 use maskd_detect_core::{NormalizedView, SyncDetector};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -56,18 +56,36 @@ impl SyncDetector for CnPiiDetector {
     }
 
     fn detect(&self, view: &NormalizedView<'_>, policy: &PolicyConfig) -> Vec<Span> {
+        self.detect_bounded(view, policy, usize::MAX).unwrap_or_default()
+    }
+
+    fn detect_bounded(
+        &self,
+        view: &NormalizedView<'_>,
+        policy: &PolicyConfig,
+        max_spans: usize,
+    ) -> Result<Vec<Span>> {
         if !policy.enable_cn_rules {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let s = view.as_str();
         let bytes = s.as_bytes();
         // Ultra-fast rejection: all CN PII types require at least one ASCII digit
         if !bytes.iter().any(|b| b.is_ascii_digit()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let re = regexes();
         let mut out = Vec::new();
+        let push_span = |out: &mut Vec<Span>, sp: Span| -> Result<()> {
+            if out.len() >= max_spans {
+                return Err(MaskdError::PayloadTooLarge(format!(
+                    "cn_rules exceeded max_detected_spans ({max_spans})"
+                )));
+            }
+            out.push(sp);
+            Ok(())
+        };
 
         // 1. 18-digit Resident ID Card (GB 11643)
         for m in re.id18.find_iter(s) {
@@ -75,16 +93,20 @@ impl SyncDetector for CnPiiDetector {
                 continue;
             }
             if validate_gb11643_id18(m.as_str())
-                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+            {
+                push_span(
+                    &mut out,
+                    Span {
                         start: rs,
                         end: re_end,
                         category: EntityCategory::IdCard,
                         confidence: 0.99,
                         priority: DetectorPriority::ValidatedRule,
                         engine: DetectorEngine::CnRules,
-                    });
-                }
+                    },
+                )?;
+            }
         }
 
         // 2. Mainland Mobile Phone
@@ -93,16 +115,20 @@ impl SyncDetector for CnPiiDetector {
                 continue;
             }
             if validate_cn_mobile(m.as_str())
-                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+            {
+                push_span(
+                    &mut out,
+                    Span {
                         start: rs,
                         end: re_end,
                         category: EntityCategory::Phone,
                         confidence: 0.96,
                         priority: DetectorPriority::ValidatedRule,
                         engine: DetectorEngine::CnRules,
-                    });
-                }
+                    },
+                )?;
+            }
         }
 
         // 3. CN Landline
@@ -111,14 +137,17 @@ impl SyncDetector for CnPiiDetector {
                 continue;
             }
             if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                out.push(Span {
-                    start: rs,
-                    end: re_end,
-                    category: EntityCategory::Phone,
-                    confidence: 0.92,
-                    priority: DetectorPriority::ValidatedRule,
-                    engine: DetectorEngine::CnRules,
-                });
+                push_span(
+                    &mut out,
+                    Span {
+                        start: rs,
+                        end: re_end,
+                        category: EntityCategory::Phone,
+                        confidence: 0.92,
+                        priority: DetectorPriority::ValidatedRule,
+                        engine: DetectorEngine::CnRules,
+                    },
+                )?;
             }
         }
 
@@ -128,16 +157,20 @@ impl SyncDetector for CnPiiDetector {
                 continue;
             }
             if validate_gb32100_uscc(m.as_str())
-                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+            {
+                push_span(
+                    &mut out,
+                    Span {
                         start: rs,
                         end: re_end,
                         category: EntityCategory::CreditCode,
                         confidence: 0.99,
                         priority: DetectorPriority::ValidatedRule,
                         engine: DetectorEngine::CnRules,
-                    });
-                }
+                    },
+                )?;
+            }
         }
 
         // 5. Bank Card (Luhn + BIN prefix)
@@ -149,30 +182,37 @@ impl SyncDetector for CnPiiDetector {
             if (13..=19).contains(&digits.len())
                 && is_valid_bank_bin(&digits)
                 && validate_luhn(&digits)
-                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+            {
+                push_span(
+                    &mut out,
+                    Span {
                         start: rs,
                         end: re_end,
                         category: EntityCategory::BankCard,
                         confidence: 0.97,
                         priority: DetectorPriority::ValidatedRule,
                         engine: DetectorEngine::CnRules,
-                    });
-                }
+                    },
+                )?;
+            }
         }
 
         // 6. CN License Plate (quick check for non-ASCII province lead)
         if !s.is_ascii() {
             for m in re.plate.find_iter(s) {
                 if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
-                        start: rs,
-                        end: re_end,
-                        category: EntityCategory::Plate,
-                        confidence: 0.94,
-                        priority: DetectorPriority::ValidatedRule,
-                        engine: DetectorEngine::CnRules,
-                    });
+                    push_span(
+                        &mut out,
+                        Span {
+                            start: rs,
+                            end: re_end,
+                            category: EntityCategory::Plate,
+                            confidence: 0.94,
+                            priority: DetectorPriority::ValidatedRule,
+                            engine: DetectorEngine::CnRules,
+                        },
+                    )?;
                 }
             }
         }
@@ -180,19 +220,23 @@ impl SyncDetector for CnPiiDetector {
         // 7. Context-gated Passport / Travel Permit
         for m in re.passport_like.find_iter(s) {
             if has_passport_context(s, m.start(), m.end())
-                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    out.push(Span {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+            {
+                push_span(
+                    &mut out,
+                    Span {
                         start: rs,
                         end: re_end,
                         category: EntityCategory::Passport,
                         confidence: 0.91,
                         priority: DetectorPriority::ValidatedRule,
                         engine: DetectorEngine::CnRules,
-                    });
-                }
+                    },
+                )?;
+            }
         }
 
-        out
+        Ok(out)
     }
 }
 

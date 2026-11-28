@@ -32,6 +32,9 @@ pub enum MaskdError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("forbidden or unsupported route: {0}")]
     ForbiddenRoute(String),
 
@@ -68,7 +71,7 @@ impl MaskdError {
         match self {
             Self::BadRequest { .. } => 400,
             Self::Unauthorized(_) => 401,
-            Self::ForbiddenRoute(_) => 403,
+            Self::Forbidden(_) | Self::ForbiddenRoute(_) => 403,
             Self::PayloadTooLarge(_) => 413,
             Self::RewriteConflict(_) => 422,
             Self::Overloaded { .. } => 429,
@@ -83,6 +86,7 @@ impl MaskdError {
         match self {
             Self::BadRequest { code, .. } => code,
             Self::Unauthorized(_) => "maskd_unauthorized",
+            Self::Forbidden(_) => "maskd_forbidden",
             Self::ForbiddenRoute(_) => "maskd_unsupported_route",
             Self::PayloadTooLarge(_) => "maskd_payload_too_large",
             Self::RewriteConflict(_) => "maskd_rewrite_conflict",

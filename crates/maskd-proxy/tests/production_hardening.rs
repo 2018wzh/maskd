@@ -32,6 +32,7 @@ async fn spawn_proxy_at_dir(
         postgres_url: None,
         postgres_max_pool_size: 4,
         sqlite_group_commit_ms: 0,
+        ..Default::default()
     };
     let store = MaskdStore::open(&cfg.store).await.unwrap();
     let kr = MasterKeyring::from_passphrase_or_hex(
@@ -47,7 +48,13 @@ async fn spawn_proxy_at_dir(
             16 * 1024 * 1024,
             cfg.privacy.placeholder.clone(),
         )
-        .with_max_restore_bytes(cfg.limits.max_restored_response_bytes),
+        .with_max_restore_bytes(cfg.limits.max_restored_response_bytes)
+        .with_executable_restore_policy(
+            maskd_core::ExecutableRestorePolicy::AllowAll,
+            vec![],
+            true,
+            64,
+        ),
     );
     let dict = Arc::new(DictionaryDetector::empty());
     let pipeline = Arc::new(DetectionPipeline::new(dict, None));
@@ -90,7 +97,7 @@ async fn utility_endpoints_require_auth_isolate_subjects_bound_body_and_persist_
             label: "u1".into(),
             enabled: true,
             policy_name: "default".into(),
-            daily_token_quota: Some(20),
+            daily_token_quota: Some(39),
             created_at: chrono::Utc::now(),
         })
         .await

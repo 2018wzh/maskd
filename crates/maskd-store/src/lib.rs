@@ -85,6 +85,20 @@ pub struct RequestCommitInput {
     pub coverage_status: String,
     pub new_entries: Vec<NewVaultEntry>,
     pub authorized_existing_entry_ids: Vec<Uuid>,
+    #[serde(default = "default_renew_idle_ttl")]
+    pub renew_idle_ttl_secs: u64,
+}
+
+fn default_renew_idle_ttl() -> u64 {
+    24 * 3600
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionDekUpdate {
+    pub session_id: Uuid,
+    pub wrapped_dek_key_id: String,
+    pub wrapped_dek_nonce: [u8; 12],
+    pub wrapped_dek_ct: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,14 +218,20 @@ impl MaskdStore {
                 StoreBackend::Sqlite(s)
             }
             StoreKind::Postgres => {
-                let url = config.postgres_url.as_deref().ok_or_else(|| {
+                let url = config.resolve_postgres_url().ok_or_else(|| {
                     MaskdError::BadRequest {
                         code: "maskd_invalid_config",
-                        message: "postgres_url required when store.kind == postgres".into(),
+                        message: "postgres_url or postgres_url_env required when store.kind == postgres".into(),
                         field_location: Some("store.postgres_url".into()),
                     }
                 })?;
-                let pg = PostgresStore::connect(url, config.postgres_max_pool_size).await?;
+                let pg = PostgresStore::connect_with_tls(
+                    &url,
+                    config.postgres_max_pool_size,
+                    config.postgres_tls_mode,
+                    config.postgres_ca_cert_file.as_deref(),
+                )
+                .await?;
                 StoreBackend::Postgres(pg)
             }
         };
@@ -313,6 +333,48 @@ impl MaskdStore {
         }
     }
 
+    pub async fn validate_and_renew_session(
+        &self,
+        session_id: Uuid,
+        expected_generation: i64,
+        idle_ttl_secs: u64,
+    ) -> Result<DateTime<Utc>> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => {
+                s.validate_and_renew_session(session_id, expected_generation, idle_ttl_secs)
+                    .await
+            }
+            StoreBackend::Postgres(p) => {
+                p.validate_and_renew_session(session_id, expected_generation, idle_ttl_secs)
+                    .await
+            }
+        }
+    }
+
+    pub async fn list_active_sessions_for_rewrap(
+        &self,
+        exclude_key_id: &str,
+    ) -> Result<Vec<SessionRecord>> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.list_active_sessions_for_rewrap(exclude_key_id).await,
+            StoreBackend::Postgres(p) => p.list_active_sessions_for_rewrap(exclude_key_id).await,
+        }
+    }
+
+    pub async fn rewrap_session_deks(&self, updates: Vec<SessionDekUpdate>) -> Result<u64> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.rewrap_session_deks(updates).await,
+            StoreBackend::Postgres(p) => p.rewrap_session_deks(updates).await,
+        }
+    }
+
+    pub async fn count_sessions_by_kek(&self, key_id: &str) -> Result<u64> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.count_sessions_by_kek(key_id).await,
+            StoreBackend::Postgres(p) => p.count_sessions_by_kek(key_id).await,
+        }
+    }
+
     pub async fn load_session_entries(&self, session_id: Uuid) -> Result<Vec<VaultEntryRecord>> {
         match &self.backend {
             StoreBackend::Sqlite(s) => s.load_session_entries(session_id).await,
@@ -357,17 +419,18 @@ impl MaskdStore {
 
     pub async fn get_upstream_object(
         &self,
+        object_kind: &str,
         object_id: &str,
         subject_id: &str,
         upstream_id: &str,
     ) -> Result<Option<UpstreamObjectRecord>> {
         match &self.backend {
             StoreBackend::Sqlite(s) => {
-                s.get_upstream_object(object_id, subject_id, upstream_id)
+                s.get_upstream_object(object_kind, object_id, subject_id, upstream_id)
                     .await
             }
             StoreBackend::Postgres(p) => {
-                p.get_upstream_object(object_id, subject_id, upstream_id)
+                p.get_upstream_object(object_kind, object_id, subject_id, upstream_id)
                     .await
             }
         }
@@ -458,6 +521,20 @@ impl MaskdStore {
         }
     }
 
+    pub async fn revoke_admin_session(&self, token_hash: &[u8; 32]) -> Result<bool> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.revoke_admin_session(token_hash).await,
+            StoreBackend::Postgres(p) => p.revoke_admin_session(token_hash).await,
+        }
+    }
+
+    pub async fn revoke_admin_sessions_for_user(&self, username: &str) -> Result<u64> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.revoke_admin_sessions_for_user(username).await,
+            StoreBackend::Postgres(p) => p.revoke_admin_sessions_for_user(username).await,
+        }
+    }
+
     pub async fn upsert_admin_user(&self, user: AdminUserRecord) -> Result<()> {
         match &self.backend {
             StoreBackend::Sqlite(s) => s.upsert_admin_user(user).await,
@@ -516,6 +593,35 @@ impl MaskdStore {
         match &self.backend {
             StoreBackend::Sqlite(s) => s.add_daily_quota_usage(subject_id, day_key, delta).await,
             StoreBackend::Postgres(p) => p.add_daily_quota_usage(subject_id, day_key, delta).await,
+        }
+    }
+
+    /// Atomically reserve `amount` tokens against `limit` for `(subject_id, day_key)`.
+    /// Fails closed with `Overloaded(maskd_daily_quota_exceeded)` if `used + amount > limit`.
+    pub async fn reserve_daily_quota(
+        &self,
+        subject_id: &str,
+        day_key: i32,
+        amount: u64,
+        limit: u64,
+    ) -> Result<u64> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.reserve_daily_quota(subject_id, day_key, amount, limit).await,
+            StoreBackend::Postgres(p) => p.reserve_daily_quota(subject_id, day_key, amount, limit).await,
+        }
+    }
+
+    /// Atomically reconcile a previously reserved quota amount with actual consumed tokens.
+    pub async fn reconcile_daily_quota(
+        &self,
+        subject_id: &str,
+        day_key: i32,
+        reserved: u64,
+        actual: u64,
+    ) -> Result<u64> {
+        match &self.backend {
+            StoreBackend::Sqlite(s) => s.reconcile_daily_quota(subject_id, day_key, reserved, actual).await,
+            StoreBackend::Postgres(p) => p.reconcile_daily_quota(subject_id, day_key, reserved, actual).await,
         }
     }
 }
