@@ -318,6 +318,7 @@ mod transport {
         auth: &AuthContext,
         with_csrf: bool,
     ) -> reqwest::RequestBuilder {
+        req = req.header("x-maskd-client", "desktop");
         if let Some(tok) = &auth.bearer_token
             && !tok.trim().is_empty()
         {

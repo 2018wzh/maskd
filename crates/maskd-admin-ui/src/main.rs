@@ -100,6 +100,21 @@ enum LoginMethod {
 struct AuthSession {
     user: LoginResp,
     ctx: AuthContext,
+    direct_desktop: bool,
+}
+
+fn make_direct_desktop_session(base_url: String) -> AuthSession {
+    AuthSession {
+        user: LoginResp {
+            username: "desktop-local".into(),
+            role: "admin".into(),
+            csrf_token: String::new(),
+            session_token: None,
+            expires_at: "local-direct".into(),
+        },
+        ctx: AuthContext::unauthenticated(base_url),
+        direct_desktop: true,
+    }
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -166,11 +181,16 @@ const ICON_EYE: &str = "M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27
 
 #[component]
 fn App() -> Element {
-    let mut auth_checking = use_signal(|| true);
-    let mut session = use_signal(|| Option::<AuthSession>::None);
-    let mut server_url = use_signal(|| {
-        api::load_storage(STORAGE_SERVER_KEY).unwrap_or_else(api::default_base_url)
+    let initial_server = api::load_storage(STORAGE_SERVER_KEY).unwrap_or_else(api::default_base_url);
+    let mut auth_checking = use_signal(|| !api::is_desktop_mode());
+    let mut session = use_signal(|| {
+        if api::is_desktop_mode() {
+            Some(make_direct_desktop_session(initial_server.clone()))
+        } else {
+            None
+        }
     });
+    let mut server_url = use_signal(|| initial_server);
     let mut dark_mode = use_signal(|| {
         api::load_storage(STORAGE_THEME_KEY).as_deref() == Some("dark")
     });
@@ -180,14 +200,19 @@ fn App() -> Element {
     let mut last_sync_time = use_signal(|| "--:--:--".to_string());
     let mut snackbar = use_signal(|| Option::<String>::None);
     let mut show_password_dialog = use_signal(|| false);
+    let mut show_server_dialog = use_signal(|| false);
 
     // Sync initial theme attribute
     use_effect(move || {
         api::apply_document_theme(dark_mode());
     });
 
-    // Strict frontend auth gate: validate existing session cookie / stored bearer token on boot
+    // Web mode strict auth gate: validate existing session cookie / stored bearer token on boot.
+    // Desktop mode enters directly without authentication for local maskd instances.
     use_effect(move || {
+        if api::is_desktop_mode() {
+            return;
+        }
         let base = server_url();
         spawn(async move {
             let saved_bearer = api::load_storage(STORAGE_TOKEN_KEY);
@@ -204,6 +229,7 @@ fn App() -> Element {
                         bearer_token: saved_bearer,
                     },
                     user: me,
+                    direct_desktop: false,
                 }));
             }
             auth_checking.set(false);
@@ -221,6 +247,7 @@ fn App() -> Element {
         api::remove_storage(STORAGE_TOKEN_KEY);
         session.set(None);
         show_password_dialog.set(false);
+        show_server_dialog.set(false);
         snackbar.set(Some(reason));
     };
 
@@ -258,6 +285,13 @@ fn App() -> Element {
                         conn_state.set(ConnectionState::Live);
                         snackbar.set(Some("认证成功，已进入安全治理控制台".into()));
                     },
+                    on_desktop_local: move |_| {
+                        let local_url = api::default_base_url();
+                        server_url.set(local_url.clone());
+                        session.set(Some(make_direct_desktop_session(local_url)));
+                        conn_state.set(ConnectionState::Live);
+                        snackbar.set(Some("已切换回本地桌面端免认证直连".into()));
+                    },
                     on_msg: move |m| snackbar.set(Some(m)),
                 }
                 if let Some(msg) = snackbar() {
@@ -269,6 +303,7 @@ fn App() -> Element {
 
     let auth_ctx = active_session.ctx.clone();
     let me = active_session.user.clone();
+    let is_direct_desktop = active_session.direct_desktop;
 
     let live_dot_cls = match conn_state() {
         ConnectionState::Live => "md3-live-dot",
@@ -339,15 +374,28 @@ fn App() -> Element {
                                 "手动"
                             }
                         }
-                        span { class: "md3-chip md3-chip-primary", title: "会话到期: {me.expires_at}",
-                            Icon { path: ICON_LOCK, size: 14 }
-                            "{me.username} · {me.role}"
-                        }
-                        button {
-                            class: "md3-icon-btn",
-                            title: "修改认证密码",
-                            onclick: move |_| show_password_dialog.set(true),
-                            Icon { path: ICON_KEY, size: 20 }
+                        if is_direct_desktop {
+                            span { class: "md3-chip md3-chip-ok", title: "本地桌面端直连，无需登录认证",
+                                Icon { path: ICON_SHIELD, size: 14 }
+                                "桌面直连 · 免认证"
+                            }
+                            button {
+                                class: "md3-btn md3-btn-tonal md3-btn-sm md3-mono",
+                                title: "切换连接的 maskd 管理端地址",
+                                onclick: move |_| show_server_dialog.set(true),
+                                "{server_url()}"
+                            }
+                        } else {
+                            span { class: "md3-chip md3-chip-primary", title: "会话到期: {me.expires_at}",
+                                Icon { path: ICON_LOCK, size: 14 }
+                                "{me.username} · {me.role}"
+                            }
+                            button {
+                                class: "md3-icon-btn",
+                                title: "修改认证密码",
+                                onclick: move |_| show_password_dialog.set(true),
+                                Icon { path: ICON_KEY, size: 20 }
+                            }
                         }
                         button {
                             class: "md3-icon-btn",
@@ -355,27 +403,29 @@ fn App() -> Element {
                             onclick: toggle_theme,
                             Icon { path: if dark_mode() { ICON_SUN } else { ICON_MOON }, size: 20 }
                         }
-                        button {
-                            class: "md3-btn md3-btn-outlined md3-btn-sm",
-                            onclick: {
-                                let ctx = auth_ctx.clone();
-                                move |_| {
-                                    let ctx2 = ctx.clone();
-                                    spawn(async move {
-                                        let _ = api::post_empty(&ctx2, "/admin/v1/logout", true).await;
-                                        api::remove_storage(STORAGE_TOKEN_KEY);
-                                        session.set(None);
-                                        snackbar.set(Some("已安全退出控制台".into()));
-                                    });
-                                }
-                            },
-                            Icon { path: ICON_LOGOUT, size: 16 }
-                            "退出"
+                        if !is_direct_desktop {
+                            button {
+                                class: "md3-btn md3-btn-outlined md3-btn-sm",
+                                onclick: {
+                                    let ctx = auth_ctx.clone();
+                                    move |_| {
+                                        let ctx2 = ctx.clone();
+                                        spawn(async move {
+                                            let _ = api::post_empty(&ctx2, "/admin/v1/logout", true).await;
+                                            api::remove_storage(STORAGE_TOKEN_KEY);
+                                            session.set(None);
+                                            snackbar.set(Some("已安全退出控制台".into()));
+                                        });
+                                    }
+                                },
+                                Icon { path: ICON_LOGOUT, size: 16 }
+                                "退出"
+                            }
                         }
                     }
                 }
 
-                main { class: "md3-content",
+                main { class: "md3-content", key: "{auth_ctx.base_url}",
                     match active_tab() {
                         NavTab::Overview => rsx! {
                             OverviewPage {
@@ -452,8 +502,69 @@ fn App() -> Element {
                 }
             }
 
+            if show_server_dialog() {
+                ServerEndpointDialog {
+                    current_url: server_url(),
+                    on_close: move |_| show_server_dialog.set(false),
+                    on_save: move |next_url: String| {
+                        let clean = next_url.trim().trim_end_matches('/').to_string();
+                        if !clean.is_empty() {
+                            server_url.set(clean.clone());
+                            api::save_storage(STORAGE_SERVER_KEY, &clean);
+                            session.set(Some(make_direct_desktop_session(clean.clone())));
+                            conn_state.set(ConnectionState::Live);
+                            snackbar.set(Some(format!("已切换管理端地址至 {clean}")));
+                        }
+                        show_server_dialog.set(false);
+                    },
+                }
+            }
+
             if let Some(msg) = snackbar() {
                 Snackbar { message: msg, on_close: move |_| snackbar.set(None) }
+            }
+        }
+    }
+}
+
+#[component]
+fn ServerEndpointDialog(
+    current_url: String,
+    on_close: EventHandler<()>,
+    on_save: EventHandler<String>,
+) -> Element {
+    let mut url_input = use_signal(|| current_url);
+    let submit = move |ev: FormEvent| {
+        ev.prevent_default();
+        on_save.call(url_input());
+    };
+    rsx! {
+        div { class: "md3-scrim",
+            form { class: "md3-dialog", onsubmit: submit,
+                div { class: "md3-row-between",
+                    h3 { class: "md3-title-large", "管理端服务地址" }
+                    span { class: "md3-chip md3-chip-ok", "Desktop" }
+                }
+                div { class: "md3-field",
+                    label { class: "md3-field-label", "目标地址" }
+                    input {
+                        class: "md3-input md3-mono",
+                        placeholder: "http://127.0.0.1:8788",
+                        value: "{url_input}",
+                        oninput: move |e| url_input.set(e.value()),
+                    }
+                    span { class: "md3-field-supporting", "连接本地 maskd local 默认免认证直连；连接远程 maskd serve 将自动弹出身份认证" }
+                }
+                div { class: "md3-row", style: "justify-content:flex-end",
+                    button {
+                        r#type: "button",
+                        class: "md3-btn md3-btn-tonal md3-btn-sm",
+                        onclick: move |_| url_input.set(api::default_base_url()),
+                        "恢复本地默认"
+                    }
+                    button { r#type: "button", class: "md3-btn md3-btn-text", onclick: move |_| on_close.call(()), "取消" }
+                    button { r#type: "submit", class: "md3-btn md3-btn-filled", "连接" }
+                }
             }
         }
     }
@@ -498,6 +609,7 @@ fn LoginView(
     dark_mode: bool,
     on_toggle_theme: EventHandler<MouseEvent>,
     on_login: EventHandler<(String, AuthSession)>,
+    on_desktop_local: EventHandler<()>,
     on_msg: EventHandler<String>,
 ) -> Element {
     let mut method = use_signal(|| LoginMethod::Credentials);
@@ -555,7 +667,14 @@ fn LoginView(
                                 csrf_token: me.csrf_token.clone(),
                                 bearer_token: bearer,
                             };
-                            on_login.call((target_url, AuthSession { user: me, ctx }));
+                            on_login.call((
+                                target_url,
+                                AuthSession {
+                                    user: me,
+                                    ctx,
+                                    direct_desktop: false,
+                                },
+                            ));
                         }
                         Err(ApiError::Unauthorized) => {
                             err_text.set(Some("账号或密码错误，请检查 MASKD_ADMIN_BOOTSTRAP 或管理员凭据".into()));
@@ -584,7 +703,14 @@ fn LoginView(
                                 csrf_token: me.csrf_token.clone(),
                                 bearer_token: Some(tok),
                             };
-                            on_login.call((target_url, AuthSession { user: me, ctx }));
+                            on_login.call((
+                                target_url,
+                                AuthSession {
+                                    user: me,
+                                    ctx,
+                                    direct_desktop: false,
+                                },
+                            ));
                         }
                         Err(ApiError::Unauthorized) => {
                             err_text.set(Some("令牌无效或已过期 (HTTP 401)".into()));
@@ -718,6 +844,16 @@ fn LoginView(
                     style: "width:100%",
                     disabled: submitting(),
                     if submitting() { "正在验证身份..." } else { "验证并登录" }
+                }
+
+                if api::is_desktop_mode() {
+                    button {
+                        r#type: "button",
+                        class: "md3-btn md3-btn-tonal",
+                        style: "width:100%",
+                        onclick: move |_| on_desktop_local.call(()),
+                        "返回本地桌面端免认证直连"
+                    }
                 }
 
                 div { class: "md3-body-small", style: "text-align:center",

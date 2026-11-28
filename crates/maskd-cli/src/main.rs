@@ -437,12 +437,15 @@ async fn run_server(cfg: MaskdConfig) -> Result<()> {
             tracing::info!(addr = %admin_listen, "maskd admin console listening");
             let mut admin_rx = shutdown_rx.clone();
             let admin_fut = async move {
-                axum::serve(admin_listener, admin_app)
-                    .with_graceful_shutdown(async move {
-                        let _ = admin_rx.changed().await;
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
+                axum::serve(
+                    admin_listener,
+                    admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = admin_rx.changed().await;
+                })
+                .await
+                .map_err(anyhow::Error::from)
             };
             let tls_fut = serve_tls_loop(proxy_listener, acceptor, proxy_app, shutdown_rx);
             tokio::try_join!(tls_fut, admin_fut)?;
@@ -465,12 +468,15 @@ async fn run_server(cfg: MaskdConfig) -> Result<()> {
                 .map_err(anyhow::Error::from)
         };
         let admin_fut = async move {
-            axum::serve(admin_listener, admin_app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.changed().await;
-                })
-                .await
-                .map_err(anyhow::Error::from)
+            axum::serve(
+                admin_listener,
+                admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await
+            .map_err(anyhow::Error::from)
         };
         tokio::try_join!(proxy_fut, admin_fut)?;
     } else {

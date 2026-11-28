@@ -3,8 +3,9 @@
 
 use axum::{
     body::Body,
-    extract::{Path as AxumPath, Query, State},
+    extract::{ConnectInfo, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
@@ -26,6 +27,7 @@ use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -73,7 +75,70 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/admin/v1/maintenance/purge", post(maintenance_purge))
         .route("/admin/v1/maintenance/rotate-kek", post(maintenance_rotate_kek))
         .fallback(serve_embedded_ui)
+        .layer(middleware::from_fn(strip_untrusted_desktop_header))
         .with_state(state)
+}
+
+async fn strip_untrusted_desktop_header(mut req: Request, next: Next) -> Response {
+    if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
+        && !peer.ip().is_loopback()
+    {
+        req.headers_mut().remove("x-maskd-client");
+    }
+    next.run(req).await
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_str, _)) = rest.split_once(']') else {
+            return false;
+        };
+        return ip_str.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = trimmed.split(':').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_listen(listen: &str) -> bool {
+    if let Ok(addr) = listen.trim().parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    is_loopback_host(listen)
+}
+
+fn is_local_desktop_direct(st: &AdminState, headers: &HeaderMap) -> bool {
+    let cfg = st.proxy.config.load();
+    if cfg.mode != RuntimeMode::Local || !is_loopback_listen(&cfg.admin.listen) {
+        return false;
+    }
+    if headers
+        .get("x-maskd-client")
+        .and_then(|v| v.to_str().ok())
+        != Some("desktop")
+    {
+        return false;
+    }
+    // Reject any browser-originated request headers to prevent cross-site abuse.
+    if headers.get(header::ORIGIN).is_some()
+        || headers.get("sec-fetch-mode").is_some()
+        || headers.get("sec-fetch-site").is_some()
+        || headers.get(header::COOKIE).is_some()
+    {
+        return false;
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return false;
+    }
+    true
 }
 
 pub async fn ensure_bootstrap_admin(state: &AdminState, default_password: Option<&str>) -> Result<()> {
@@ -117,8 +182,19 @@ async fn require_auth(
     st.proxy.metrics.admin_requests_total.inc();
     let cookie_tok = extract_cookie_token(headers);
     let used_cookie = cookie_tok.is_some();
+    let bearer_tok = extract_bearer(headers);
+    if cookie_tok.is_none() && bearer_tok.is_none() && is_local_desktop_direct(st, headers) {
+        return Ok(AdminSessionRecord {
+            token_hash: [0u8; 32],
+            username: "desktop-local".into(),
+            role: "admin".into(),
+            csrf_token: String::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::days(3650),
+            revoked: false,
+        });
+    }
     let token = cookie_tok
-        .or_else(|| extract_bearer(headers))
+        .or(bearer_tok)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "missing admin session").into_response())?;
     let hash = sha256_bytes(token.as_bytes());
     let sess = st
@@ -280,6 +356,13 @@ async fn change_password(
         Ok(s) => s,
         Err(r) => return r,
     };
+    if sess.username == "desktop-local" {
+        return (
+            StatusCode::BAD_REQUEST,
+            "local desktop direct session does not use password auth",
+        )
+            .into_response();
+    }
     if req.new_password.trim().len() < 8 {
         return (StatusCode::BAD_REQUEST, "new password must be at least 8 characters")
             .into_response();
