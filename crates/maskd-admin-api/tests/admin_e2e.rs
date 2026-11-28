@@ -98,7 +98,6 @@ async fn admin_ui_assets_rbac_csrf_key_isolation_and_metrics() {
             subject_id: "sub1".into(),
             label: "k1".into(),
             policy_name: "default".into(),
-            daily_token_quota: None,
         })
         .send()
         .await
@@ -115,7 +114,6 @@ async fn admin_ui_assets_rbac_csrf_key_isolation_and_metrics() {
             subject_id: "sub1".into(),
             label: "k1".into(),
             policy_name: "default".into(),
-            daily_token_quota: None,
         })
         .send()
         .await
@@ -134,6 +132,37 @@ async fn admin_ui_assets_rbac_csrf_key_isolation_and_metrics() {
     assert!(!list_raw.contains("sk-secret-raw-123"));
     let parsed: Vec<KeySelectorDto> = serde_json::from_str(&list_raw).unwrap();
     assert_eq!(parsed.len(), 1);
+
+    // DELETE key selector -> 204, list becomes empty, duplicate delete -> 404
+    let key_id = parsed[0].id;
+    let deleted = client
+        .delete(format!("http://{addr}/admin/v1/key-selectors/{key_id}"))
+        .header("cookie", &cookie_pair)
+        .header("x-csrf-token", &login_resp.csrf_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+
+    let after_del: Vec<KeySelectorDto> = client
+        .get(format!("http://{addr}/admin/v1/key-selectors"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_del.is_empty());
+
+    let missing_del = client
+        .delete(format!("http://{addr}/admin/v1/key-selectors/{key_id}"))
+        .header("cookie", &cookie_pair)
+        .header("x-csrf-token", &login_resp.csrf_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_del.status(), 404);
 
     // 4. Sandbox test
     let sbx: SandboxRunResp = client
@@ -238,7 +267,6 @@ async fn desktop_local_direct_access_and_security_boundaries() {
             subject_id: "desktop-user".into(),
             label: "local-key".into(),
             policy_name: "default".into(),
-            daily_token_quota: None,
         })
         .send()
         .await

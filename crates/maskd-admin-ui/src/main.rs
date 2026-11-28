@@ -1391,7 +1391,6 @@ fn KeysPage(
             subject_id: subject(),
             label: label(),
             policy_name: policy(),
-            daily_token_quota: None,
         };
         let ctx = auth_add.clone();
         spawn(async move {
@@ -1465,17 +1464,13 @@ fn KeysPage(
             }
             div { class: "md3-table-wrap",
                 table { class: "md3-table",
-                    thead { tr { th { "标签" } th { "主体 ID" } th { "策略" } th { "密钥版本" } th { "日配额" } th { "状态" } th { "操作" } } }
+                    thead { tr { th { "标签" } th { "主体 ID" } th { "策略" } th { "状态" } th { "操作" } } }
                     tbody {
                         for k in keys() {
                             tr {
                                 td { "{k.label}" }
                                 td { class: "md3-mono", "{k.subject_id}" }
                                 td { span { class: "md3-chip md3-chip-secondary", "{k.policy_name}" } }
-                                td { class: "md3-mono", "{k.key_id}" }
-                                td { class: "md3-mono",
-                                    if let Some(q) = k.daily_token_quota { "{q}" } else { "不限" }
-                                }
                                 td {
                                     if k.enabled {
                                         span { class: "md3-chip md3-chip-ok", "已启用" }
@@ -1484,25 +1479,48 @@ fn KeysPage(
                                     }
                                 }
                                 td {
-                                    button {
-                                        class: "md3-btn md3-btn-tonal md3-btn-sm",
-                                        onclick: {
-                                            let ctx = auth.clone();
-                                            let id = k.id;
-                                            let next = !k.enabled;
-                                            move |_| {
-                                                let ctx2 = ctx.clone();
-                                                spawn(async move {
-                                                    let body = ToggleKeySelectorReq { enabled: next };
-                                                    match api::patch_json_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}"), &body).await {
-                                                        Ok(_) => reload_tick.set(reload_tick() + 1),
-                                                        Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                                                        Err(e) => on_msg.call(e.to_string()),
-                                                    }
-                                                });
-                                            }
-                                        },
-                                        if k.enabled { "停用" } else { "启用" }
+                                    div { class: "md3-row",
+                                        button {
+                                            class: "md3-btn md3-btn-tonal md3-btn-sm",
+                                            onclick: {
+                                                let ctx = auth.clone();
+                                                let id = k.id;
+                                                let next = !k.enabled;
+                                                move |_| {
+                                                    let ctx2 = ctx.clone();
+                                                    spawn(async move {
+                                                        let body = ToggleKeySelectorReq { enabled: next };
+                                                        match api::patch_json_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}"), &body).await {
+                                                            Ok(_) => reload_tick.set(reload_tick() + 1),
+                                                            Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
+                                                            Err(e) => on_msg.call(e.to_string()),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            if k.enabled { "停用" } else { "启用" }
+                                        }
+                                        button {
+                                            class: "md3-btn md3-btn-danger md3-btn-sm",
+                                            onclick: {
+                                                let ctx = auth.clone();
+                                                let id = k.id;
+                                                move |_| {
+                                                    let ctx2 = ctx.clone();
+                                                    spawn(async move {
+                                                        match api::delete_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}")).await {
+                                                            Ok(_) => {
+                                                                on_msg.call("已删除 api-key 选择器".into());
+                                                                reload_tick.set(reload_tick() + 1);
+                                                            }
+                                                            Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
+                                                            Err(e) => on_msg.call(format!("删除失败: {e}")),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "删除"
+                                        }
                                     }
                                 }
                             }

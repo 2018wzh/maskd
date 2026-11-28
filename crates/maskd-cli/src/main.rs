@@ -116,6 +116,10 @@ enum AdminCmd {
         #[arg(long, default_value = "default")]
         policy: String,
     },
+    DeleteKey {
+        #[arg(long)]
+        id: Uuid,
+    },
     CreateUser {
         #[arg(long)]
         username: String,
@@ -696,6 +700,14 @@ async fn run_admin_subcommand(cfg: MaskdConfig, sub: AdminCmd) -> Result<()> {
                 })
                 .await?;
             println!("Added key selector id={id}");
+        }
+        AdminCmd::DeleteKey { id } => {
+            let store = MaskdStore::open(&cfg.store).await?;
+            if store.delete_key_selector(id).await? {
+                println!("Deleted key selector id={id}");
+            } else {
+                println!("Key selector id={id} not found");
+            }
         }
         AdminCmd::CreateUser {
             username,

@@ -74,12 +74,10 @@ pub struct AdminOverviewDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeySelectorDto {
     pub id: Uuid,
-    pub key_id: String,
     pub subject_id: String,
     pub label: String,
     pub enabled: bool,
     pub policy_name: String,
-    pub daily_token_quota: Option<u64>,
     pub created_at: String,
 }
 
@@ -89,7 +87,6 @@ pub struct CreateKeySelectorReq {
     pub subject_id: String,
     pub label: String,
     pub policy_name: String,
-    pub daily_token_quota: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -267,6 +267,17 @@ impl MaskdStore {
         self.reload_selector_cache().await
     }
 
+    pub async fn delete_key_selector(&self, id: Uuid) -> Result<bool> {
+        let deleted = match &self.backend {
+            StoreBackend::Sqlite(s) => s.delete_key_selector(id).await?,
+            StoreBackend::Postgres(p) => p.delete_key_selector(id).await?,
+        };
+        if deleted {
+            self.reload_selector_cache().await?;
+        }
+        Ok(deleted)
+    }
+
     pub async fn list_key_selectors(&self) -> Result<Vec<KeySelectorRecord>> {
         match &self.backend {
             StoreBackend::Sqlite(s) => s.list_key_selectors().await,

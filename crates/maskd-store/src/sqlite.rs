@@ -18,6 +18,7 @@ use uuid::Uuid;
 enum WriteJob {
     UpsertSelector(KeySelectorRecord, oneshot::Sender<Result<()>>),
     SetSelectorEnabled(Uuid, bool, oneshot::Sender<Result<()>>),
+    DeleteSelector(Uuid, oneshot::Sender<Result<bool>>),
     GetOrCreateSession(SessionRecord, oneshot::Sender<Result<SessionRecord>>),
     RevokeSession(Uuid, oneshot::Sender<Result<i64>>),
     CommitRequest(RequestCommitInput, oneshot::Sender<Result<RequestCommitOutput>>),
@@ -142,6 +143,10 @@ impl SqliteStore {
     pub async fn set_key_selector_enabled(&self, id: Uuid, enabled: bool) -> Result<()> {
         self.send_write(|tx| WriteJob::SetSelectorEnabled(id, enabled, tx))
             .await
+    }
+
+    pub async fn delete_key_selector(&self, id: Uuid) -> Result<bool> {
+        self.send_write(|tx| WriteJob::DeleteSelector(id, tx)).await
     }
 
     pub async fn list_key_selectors(&self) -> Result<Vec<KeySelectorRecord>> {
@@ -942,6 +947,7 @@ fn run_core_group_commit_loop(
 
 enum JobOutcome {
     Unit,
+    Bool(bool),
     Session(SessionRecord),
     I64(i64),
     U64(u64),
@@ -992,6 +998,15 @@ fn apply_job_in_tx(tx: &rusqlite::Transaction<'_>, job: &WriteJob) -> Result<Job
             )
             .map_err(map_sql_err)?;
             Ok(JobOutcome::Unit)
+        }
+        WriteJob::DeleteSelector(id, _) => {
+            let n = tx
+                .execute(
+                    "DELETE FROM key_selectors WHERE id = ?1",
+                    params![id.to_string()],
+                )
+                .map_err(map_sql_err)?;
+            Ok(JobOutcome::Bool(n > 0))
         }
         WriteJob::GetOrCreateSession(cand, _) => {
             tx.execute(
@@ -1382,6 +1397,8 @@ fn deliver_result(job: WriteJob, res: Result<JobOutcome>) {
         (WriteJob::UpsertSelector(_, tx), Err(e)) => { let _ = tx.send(Err(e)); }
         (WriteJob::SetSelectorEnabled(_, _, tx), Ok(JobOutcome::Unit)) => { let _ = tx.send(Ok(())); }
         (WriteJob::SetSelectorEnabled(_, _, tx), Err(e)) => { let _ = tx.send(Err(e)); }
+        (WriteJob::DeleteSelector(_, tx), Ok(JobOutcome::Bool(b))) => { let _ = tx.send(Ok(b)); }
+        (WriteJob::DeleteSelector(_, tx), Err(e)) => { let _ = tx.send(Err(e)); }
         (WriteJob::GetOrCreateSession(_, tx), Ok(JobOutcome::Session(s))) => { let _ = tx.send(Ok(s)); }
         (WriteJob::GetOrCreateSession(_, tx), Err(e)) => { let _ = tx.send(Err(e)); }
         (WriteJob::RevokeSession(_, tx), Ok(JobOutcome::I64(g))) => { let _ = tx.send(Ok(g)); }

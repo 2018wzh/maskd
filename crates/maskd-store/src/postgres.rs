@@ -91,6 +91,15 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub async fn delete_key_selector(&self, id: Uuid) -> Result<bool> {
+        let client = self.pool.get().await.map_err(|e| pg_unavail(&e.to_string()))?;
+        let n = client
+            .execute("DELETE FROM key_selectors WHERE id = $1", &[&id])
+            .await
+            .map_err(|e| pg_unavail(&e.to_string()))?;
+        Ok(n > 0)
+    }
+
     pub async fn list_key_selectors(&self) -> Result<Vec<KeySelectorRecord>> {
         let client = self.pool.get().await.map_err(|e| pg_unavail(&e.to_string()))?;
         let rows = client

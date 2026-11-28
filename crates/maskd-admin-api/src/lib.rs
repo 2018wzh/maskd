@@ -60,7 +60,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
             "/admin/v1/key-selectors",
             get(list_keys).post(create_key),
         )
-        .route("/admin/v1/key-selectors/{id}", patch(toggle_key))
+        .route("/admin/v1/key-selectors/{id}", patch(toggle_key).delete(delete_key))
         .route("/admin/v1/config/validate", post(validate_config))
         .route("/admin/v1/config/publish", post(publish_config))
         .route("/admin/v1/config/revisions", get(list_revisions))
@@ -522,12 +522,10 @@ async fn list_keys(State(st): State<AdminState>, headers: HeaderMap, method: Met
             list.into_iter()
                 .map(|k| KeySelectorDto {
                     id: k.id,
-                    key_id: k.key_id,
                     subject_id: k.subject_id,
                     label: k.label,
                     enabled: k.enabled,
                     policy_name: k.policy_name,
-                    daily_token_quota: k.daily_token_quota,
                     created_at: k.created_at.to_rfc3339(),
                 })
                 .collect::<Vec<_>>(),
@@ -559,7 +557,7 @@ async fn create_key(
         label: req.label,
         enabled: true,
         policy_name: req.policy_name,
-        daily_token_quota: req.daily_token_quota,
+        daily_token_quota: None,
         created_at: chrono::Utc::now(),
     };
     if st.proxy.store.upsert_key_selector(rec).await.is_err() {
@@ -611,6 +609,39 @@ async fn toggle_key(
         })
         .await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn delete_key(
+    State(st): State<AdminState>,
+    headers: HeaderMap,
+    method: Method,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    let sess = match require_auth(&st, &headers, &method, "operator").await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match st.proxy.store.delete_key_selector(id).await {
+        Ok(true) => {
+            let _ = st
+                .proxy
+                .store
+                .record_audit(AuditEventRecord {
+                    event_id: Uuid::new_v4(),
+                    actor: sess.username,
+                    action: "key_delete".into(),
+                    target_id: id.to_string(),
+                    revision: None,
+                    outcome: "ok".into(),
+                    metadata_json: "{}".into(),
+                    created_at: chrono::Utc::now(),
+                })
+                .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn validate_config(
