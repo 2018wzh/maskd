@@ -119,21 +119,28 @@ impl Default for MaskdConfig {
             routes: vec![
                 RouteConfig {
                     name: "anthropic".into(),
-                    prefix: "/anthropic".into(),
+                    prefix: "/".into(),
                     upstream: None,
                     protocol: Some(ProtocolKind::AnthropicMessages),
                     policy: "default".into(),
                 },
                 RouteConfig {
-                    name: "openai".into(),
-                    prefix: "/openai".into(),
+                    name: "openai-chat".into(),
+                    prefix: "/".into(),
                     upstream: None,
-                    protocol: None,
+                    protocol: Some(ProtocolKind::OpenAiChat),
+                    policy: "default".into(),
+                },
+                RouteConfig {
+                    name: "openai-responses".into(),
+                    prefix: "/".into(),
+                    upstream: None,
+                    protocol: Some(ProtocolKind::OpenAiResponses),
                     policy: "default".into(),
                 },
                 RouteConfig {
                     name: "gemini".into(),
-                    prefix: "/gemini".into(),
+                    prefix: "/".into(),
                     upstream: None,
                     protocol: Some(ProtocolKind::GeminiNative),
                     policy: "default".into(),
@@ -215,6 +222,38 @@ impl MaskdConfig {
                 message: "policies.default must exist".into(),
                 field_location: Some("policies.default".into()),
             });
+        }
+        let mut seen_routes = std::collections::HashSet::new();
+        for r in &self.routes {
+            if !r.prefix.starts_with('/') {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_config",
+                    message: format!("route '{}' prefix '{}' must start with '/'", r.name, r.prefix),
+                    field_location: Some("routes".into()),
+                });
+            }
+            let norm_prefix = if r.prefix == "/" {
+                "/".to_string()
+            } else {
+                r.prefix.trim_end_matches('/').to_string()
+            };
+            if !seen_routes.insert((norm_prefix.clone(), r.protocol)) {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_config",
+                    message: format!(
+                        "duplicate route for prefix '{}' and protocol {:?}",
+                        norm_prefix, r.protocol
+                    ),
+                    field_location: Some("routes".into()),
+                });
+            }
+            if !self.policies.contains_key(&r.policy) {
+                return Err(MaskdError::BadRequest {
+                    code: "maskd_invalid_config",
+                    message: format!("route '{}' references unknown policy '{}'", r.name, r.policy),
+                    field_location: Some("routes".into()),
+                });
+            }
         }
         Ok(())
     }

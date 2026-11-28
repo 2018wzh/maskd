@@ -37,14 +37,14 @@ impl AnthropicChatAdapter {
         let is_stream = doc.top_level_bool("stream").unwrap_or(false);
 
         // Locate signed thinking blocks via typed JSON pass only when `"signature"` key appears
-        if raw_str.contains("\"signature\"") {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
-                if let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
+        if raw_str.contains("\"signature\"")
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
+                && let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
                     for msg in msgs {
                         if let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) {
                             for blk in blocks {
-                                if blk.get("type").and_then(|t| t.as_str()) == Some("thinking") {
-                                    if let Some(sig) = blk.get("signature").and_then(|s| s.as_str()) {
+                                if blk.get("type").and_then(|t| t.as_str()) == Some("thinking")
+                                    && let Some(sig) = blk.get("signature").and_then(|s| s.as_str()) {
                                         let fp = canonical_thinking_fingerprint(blk);
                                         if let Some((bs, be)) = find_signed_block_byte_range(raw_str, sig) {
                                             signed_thinking_replays.push(SignedThinkingTarget {
@@ -58,13 +58,10 @@ impl AnthropicChatAdapter {
                                             coverage.opaque_bytes += blk.to_string().len() as u64;
                                         }
                                     }
-                                }
                             }
                         }
                     }
                 }
-            }
-        }
 
         // Track document/image `source.type` & `source.media_type` so plain-text `source.data` IS scanned
         let mut source_types: HashMap<String, String> = HashMap::new();
@@ -395,14 +392,13 @@ impl AnthropicSseRestorer {
                                             self.map.clone(),
                                             RestoreChannelMode::PlainText,
                                         );
-                                        if let Some(init_txt) = cb.get("text").and_then(|v| v.as_str()) {
-                                            if !init_txt.is_empty() {
+                                        if let Some(init_txt) = cb.get("text").and_then(|v| v.as_str())
+                                            && !init_txt.is_empty() {
                                                 let b = restorer.push_bytes(init_txt.as_bytes())?;
                                                 cb["text"] = serde_json::Value::String(
                                                     String::from_utf8_lossy(&b).into_owned(),
                                                 );
                                             }
-                                        }
                                         self.text_restorers.insert(idx, restorer);
                                     }
                                     Some("tool_use") => {

@@ -62,14 +62,12 @@ impl MasterKeyring {
 
     pub fn from_passphrase_or_hex(dataset_uuid: Uuid, raw: &str) -> Self {
         let mut out = [0u8; 32];
-        if raw.len() == 64 {
-            if let Ok(bytes) = hex::decode(raw) {
-                if bytes.len() == 32 {
+        if raw.len() == 64
+            && let Ok(bytes) = hex::decode(raw)
+                && bytes.len() == 32 {
                     out.copy_from_slice(&bytes);
                     return Self::from_single_secret(dataset_uuid, "kek-v1", out);
                 }
-            }
-        }
         let hash = blake3::derive_key("maskd/v1/master-key-from-passphrase", raw.as_bytes());
         out.copy_from_slice(&hash);
         Self::from_single_secret(dataset_uuid, "kek-v1", out)

@@ -195,7 +195,7 @@ async fn codex_responses_zstd_apply_patch_custom_tool_and_home_prefix() {
     .unwrap();
 
     let r1 = client
-        .post(format!("http://{proxy}/openai/v1/responses"))
+        .post(format!("http://{proxy}/v1/responses"))
         .header("content-type", "application/json")
         .header("content-encoding", "zstd")
         .header("x-codex-turn-metadata", "{\"workspaces\":{\"/home/alice/repo\":{}}}")
@@ -255,7 +255,7 @@ async fn codex_responses_zstd_apply_patch_custom_tool_and_home_prefix() {
     });
 
     let r2 = client
-        .post(format!("http://{proxy}/openai/v1/responses"))
+        .post(format!("http://{proxy}/v1/responses"))
         .json(&turn2_body)
         .send()
         .await
@@ -332,7 +332,7 @@ async fn codex_responses_websocket_without_stream_id_multi_turn_lineage() {
     }
     let (proxy, _) = spawn_proxy_with(cfg).await;
 
-    let mut req = format!("ws://{proxy}/openai/v1/responses")
+    let mut req = format!("ws://{proxy}/v1/responses")
         .into_client_request()
         .unwrap();
     req.headers_mut()
@@ -360,11 +360,10 @@ async fn codex_responses_websocket_without_stream_id_multi_turn_lineage() {
     .unwrap();
 
     loop {
-        if let Some(Ok(TungMsg::Text(t))) = ws.next().await {
-            if t.contains("response.completed") {
+        if let Some(Ok(TungMsg::Text(t))) = ws.next().await
+            && t.contains("response.completed") {
                 break;
             }
-        }
     }
 
     // Turn 2 with previous_response_id (no secret in Turn 2 input; relies on inherited WS lineage!)
@@ -488,7 +487,7 @@ async fn claude_code_dual_auth_brotli_redacted_thinking_and_telemetry_sink() {
 
     // 1. Telemetry batch local no-op sink
     let telem = client
-        .post(format!("http://{proxy}/anthropic/api/event_logging/batch"))
+        .post(format!("http://{proxy}/api/event_logging/batch"))
         .json(&serde_json::json!({"events":[]}))
         .send()
         .await
@@ -501,7 +500,7 @@ async fn claude_code_dual_auth_brotli_redacted_thinking_and_telemetry_sink() {
 
     // 2. Model detail passthrough via wildcard `/v1/models/*`
     let m_resp = client
-        .get(format!("http://{proxy}/anthropic/v1/models/claude-sonnet-4-5"))
+        .get(format!("http://{proxy}/v1/models/claude-sonnet-4-5"))
         .send()
         .await
         .unwrap();
@@ -537,7 +536,7 @@ async fn claude_code_dual_auth_brotli_redacted_thinking_and_telemetry_sink() {
     .unwrap();
 
     let msg_resp = client
-        .post(format!("http://{proxy}/anthropic/v1/messages?beta=true"))
+        .post(format!("http://{proxy}/v1/messages?beta=true"))
         .header("content-type", "application/json")
         .header("content-encoding", "br")
         .header("authorization", "Bearer unlisted-oauth-token")
@@ -606,7 +605,7 @@ async fn opencode_aider_chat_completions_reasoning_and_buffered_tool_calls() {
     let (proxy, _) = spawn_proxy_with(cfg).await;
 
     let resp = reqwest::Client::new()
-        .post(format!("http://{proxy}/openai/v1/chat/completions"))
+        .post(format!("http://{proxy}/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "deepseek-reasoner",
             "stream": true,

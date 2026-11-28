@@ -520,8 +520,8 @@ impl VaultService {
         // Ensure edits & request_aliases match canonical winning entries
         let mut rewrites_needed: HashMap<String, String> = HashMap::new();
         for (orig_hmac, proposed) in &new_entries_by_hmac {
-            if let Some(winner) = winning_map.get(orig_hmac) {
-                if winner.alias != proposed.alias {
+            if let Some(winner) = winning_map.get(orig_hmac)
+                && winner.alias != proposed.alias {
                     let orig_pt = session.key_material.decrypt_record(
                         &session.subject_id,
                         "vault_entry",
@@ -535,7 +535,6 @@ impl VaultService {
                     request_aliases.insert(winner.alias.clone(), orig_str);
                     rewrites_needed.insert(proposed.alias.clone(), winner.alias.clone());
                 }
-            }
         }
         if !rewrites_needed.is_empty() {
             for edit in &mut edits {

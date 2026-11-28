@@ -74,8 +74,8 @@ impl SyncDetector for CnPiiDetector {
             if !has_digit_boundary(bytes, m.start(), m.end()) {
                 continue;
             }
-            if validate_gb11643_id18(m.as_str()) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+            if validate_gb11643_id18(m.as_str())
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                     out.push(Span {
                         start: rs,
                         end: re_end,
@@ -85,7 +85,6 @@ impl SyncDetector for CnPiiDetector {
                         engine: DetectorEngine::CnRules,
                     });
                 }
-            }
         }
 
         // 2. Mainland Mobile Phone
@@ -93,8 +92,8 @@ impl SyncDetector for CnPiiDetector {
             if !has_digit_boundary(bytes, m.start(), m.end()) {
                 continue;
             }
-            if validate_cn_mobile(m.as_str()) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+            if validate_cn_mobile(m.as_str())
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                     out.push(Span {
                         start: rs,
                         end: re_end,
@@ -104,7 +103,6 @@ impl SyncDetector for CnPiiDetector {
                         engine: DetectorEngine::CnRules,
                     });
                 }
-            }
         }
 
         // 3. CN Landline
@@ -129,8 +127,8 @@ impl SyncDetector for CnPiiDetector {
             if !has_alnum_boundary(bytes, m.start(), m.end()) {
                 continue;
             }
-            if validate_gb32100_uscc(m.as_str()) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+            if validate_gb32100_uscc(m.as_str())
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                     out.push(Span {
                         start: rs,
                         end: re_end,
@@ -140,7 +138,6 @@ impl SyncDetector for CnPiiDetector {
                         engine: DetectorEngine::CnRules,
                     });
                 }
-            }
         }
 
         // 5. Bank Card (Luhn + BIN prefix)
@@ -152,8 +149,7 @@ impl SyncDetector for CnPiiDetector {
             if (13..=19).contains(&digits.len())
                 && is_valid_bank_bin(&digits)
                 && validate_luhn(&digits)
-            {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                     out.push(Span {
                         start: rs,
                         end: re_end,
@@ -163,7 +159,6 @@ impl SyncDetector for CnPiiDetector {
                         engine: DetectorEngine::CnRules,
                     });
                 }
-            }
         }
 
         // 6. CN License Plate (quick check for non-ASCII province lead)
@@ -184,8 +179,8 @@ impl SyncDetector for CnPiiDetector {
 
         // 7. Context-gated Passport / Travel Permit
         for m in re.passport_like.find_iter(s) {
-            if has_passport_context(s, m.start(), m.end()) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+            if has_passport_context(s, m.start(), m.end())
+                && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                     out.push(Span {
                         start: rs,
                         end: re_end,
@@ -195,7 +190,6 @@ impl SyncDetector for CnPiiDetector {
                         engine: DetectorEngine::CnRules,
                     });
                 }
-            }
         }
 
         out

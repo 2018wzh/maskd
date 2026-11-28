@@ -54,6 +54,32 @@ pub(crate) fn resolve(parts: &Parts, config: &UpstreamConfig) -> Option<IpAddr> 
     Some(client)
 }
 
+pub(crate) fn set_headers(headers: &mut HeaderMap, client: Option<IpAddr>) {
+    for name in FORWARDING_HEADERS.into_iter().chain([
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "cf-pseudo-ipv4",
+        "true-client-ip",
+        "x-client-ip",
+        "x-original-forwarded-for",
+    ]) {
+        headers.remove(name);
+    }
+    if let Some(ip) = client {
+        let value: HeaderValue = ip.to_string().parse().expect("IP address is ASCII");
+        headers.insert("x-forwarded-for", value.clone());
+        headers.insert("x-real-ip", value);
+        let forwarded = match ip {
+            IpAddr::V4(v4) => format!("for={v4}"),
+            IpAddr::V6(v6) => format!("for=\"[{v6}]\""),
+        };
+        headers.insert(
+            "forwarded",
+            forwarded.parse().expect("Forwarded value is ASCII"),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,31 +121,5 @@ mod tests {
         assert_eq!(resolve(&parts, &config), None);
         set_headers(&mut parts.headers, None);
         assert!(!parts.headers.contains_key("x-forwarded-for"));
-    }
-}
-
-pub(crate) fn set_headers(headers: &mut HeaderMap, client: Option<IpAddr>) {
-    for name in FORWARDING_HEADERS.into_iter().chain([
-        "cf-connecting-ip",
-        "cf-connecting-ipv6",
-        "cf-pseudo-ipv4",
-        "true-client-ip",
-        "x-client-ip",
-        "x-original-forwarded-for",
-    ]) {
-        headers.remove(name);
-    }
-    if let Some(ip) = client {
-        let value: HeaderValue = ip.to_string().parse().expect("IP address is ASCII");
-        headers.insert("x-forwarded-for", value.clone());
-        headers.insert("x-real-ip", value);
-        let forwarded = match ip {
-            IpAddr::V4(v4) => format!("for={v4}"),
-            IpAddr::V6(v6) => format!("for=\"[{v6}]\""),
-        };
-        headers.insert(
-            "forwarded",
-            forwarded.parse().expect("Forwarded value is ASCII"),
-        );
     }
 }

@@ -312,6 +312,21 @@ async fn sdk_route_canonicalization_v1_dedup_passthrough_and_thinking_entry_inhe
     let mut cfg = MaskdConfig::default();
     // Upstream configured WITH trailing /v1 -> maskd must avoid /v1/v1 duplication!
     cfg.upstream.base_url = format!("http://{up}/v1");
+    // Also attach explicit sub-prefixes alongside the default New API root routes
+    cfg.routes.push(RouteConfig {
+        name: "openai-sub".into(),
+        prefix: "/openai".into(),
+        upstream: None,
+        protocol: None,
+        policy: "default".into(),
+    });
+    cfg.routes.push(RouteConfig {
+        name: "anthropic-sub".into(),
+        prefix: "/anthropic".into(),
+        upstream: None,
+        protocol: Some(maskd_core::ProtocolKind::AnthropicMessages),
+        policy: "default".into(),
+    });
     let (proxy, _) = spawn_proxy_with(cfg, None).await;
     let client = reqwest::Client::new();
 
@@ -707,4 +722,211 @@ async fn multi_window_long_context_scales_timeout_without_25k_wall() {
     let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
     let content = body["choices"][0]["message"]["content"].as_str().unwrap();
     assert!(content.contains("13800138000"));
+}
+
+#[tokio::test]
+async fn new_api_style_shared_prefix_coexisting_endpoints_dispatch_independently() {
+    // Spawn 3 distinct mock upstreams (OpenAI, Anthropic, Gemini) sharing the single root prefix `/`.
+    let openai_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let txt = body["messages"][0]["content"].as_str().unwrap_or("");
+                assert!(!txt.contains("13800138000"));
+                Json(serde_json::json!({
+                    "id": "chat-shared",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("openai:{txt}")}}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let txt = body["input"].as_str().unwrap_or("");
+                assert!(!txt.contains("13800138000"));
+                Json(serde_json::json!({
+                    "id": "resp-shared",
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": format!("responses:{txt}")}]}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"object": "list", "source": "openai", "data": []})) }),
+        );
+    let openai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let openai_addr = openai_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(openai_listener, openai_app).await.unwrap(); });
+
+    let anthropic_app = Router::new().route(
+        "/v1/messages",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            let txt = body["messages"][0]["content"].as_str().unwrap_or("");
+            assert!(!txt.contains("13800138000"));
+            Json(serde_json::json!({
+                "id": "msg-shared",
+                "type": "message",
+                "content": [{"type": "text", "text": format!("anthropic:{txt}")}]
+            }))
+        }),
+    );
+    let anthropic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anthropic_addr = anthropic_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(anthropic_listener, anthropic_app).await.unwrap(); });
+
+    let gemini_app = Router::new()
+        .route(
+            "/v1beta/models/{model_action}",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let txt = body["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+                assert!(!txt.contains("13800138000"));
+                Json(serde_json::json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": format!("gemini-v1beta:{txt}")}]}}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/models/{model_action}",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let txt = body["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+                assert!(!txt.contains("13800138000"));
+                Json(serde_json::json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": format!("gemini-v1:{txt}")}]}}]
+                }))
+            }),
+        )
+        .route(
+            "/v1beta/models",
+            get(|| async { Json(serde_json::json!({"source": "gemini", "models": []})) }),
+        );
+    let gemini_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gemini_addr = gemini_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(gemini_listener, gemini_app).await.unwrap(); });
+
+    let cfg = MaskdConfig {
+        routes: vec![
+            RouteConfig {
+                name: "anthropic".into(),
+                prefix: "/".into(),
+                upstream: Some(format!("http://{anthropic_addr}")),
+                protocol: Some(maskd_core::ProtocolKind::AnthropicMessages),
+                policy: "default".into(),
+            },
+            RouteConfig {
+                name: "openai-chat".into(),
+                prefix: "/".into(),
+                upstream: Some(format!("http://{openai_addr}")),
+                protocol: Some(maskd_core::ProtocolKind::OpenAiChat),
+                policy: "default".into(),
+            },
+            RouteConfig {
+                name: "openai-responses".into(),
+                prefix: "/".into(),
+                upstream: Some(format!("http://{openai_addr}")),
+                protocol: Some(maskd_core::ProtocolKind::OpenAiResponses),
+                policy: "default".into(),
+            },
+            RouteConfig {
+                name: "gemini".into(),
+                prefix: "/".into(),
+                upstream: Some(format!("http://{gemini_addr}")),
+                protocol: Some(maskd_core::ProtocolKind::GeminiNative),
+                policy: "default".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    cfg.validate().unwrap();
+
+    let (proxy, _) = spawn_proxy_with(cfg, None).await;
+    let client = reqwest::Client::new();
+
+    // 1. OpenAI Chat on shared root `/`
+    let chat: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Call 13800138000"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chat["choices"][0]["message"]["content"], "openai:Call 13800138000");
+
+    // 2. OpenAI Responses on shared root `/`
+    let resp: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/responses"))
+        .json(&serde_json::json!({"model": "gpt-5", "input": "Call 13800138000"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["output"][0]["content"][0]["text"], "responses:Call 13800138000");
+
+    // 3. Anthropic Messages on shared root `/`
+    let ant: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/messages"))
+        .json(&serde_json::json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Call 13800138000"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ant["content"][0]["text"], "anthropic:Call 13800138000");
+
+    // 4. Gemini Native (/v1beta/models/... AND /v1/models/...) on shared root `/`
+    let gem_beta: serde_json::Value = client
+        .post(format!("http://{proxy}/v1beta/models/gemini-2.5-pro:generateContent"))
+        .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "Call 13800138000"}]}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gem_beta["candidates"][0]["content"]["parts"][0]["text"], "gemini-v1beta:Call 13800138000");
+
+    let gem_v1: serde_json::Value = client
+        .post(format!("http://{proxy}/v1/models/gemini-2.5-pro:generateContent"))
+        .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "Call 13800138000"}]}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gem_v1["candidates"][0]["content"]["parts"][0]["text"], "gemini-v1:Call 13800138000");
+
+    // 5. Passthrough models lists route to respective upstream families
+    let m_openai: serde_json::Value = client
+        .get(format!("http://{proxy}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_openai["source"], "openai");
+
+    let m_gemini: serde_json::Value = client
+        .get(format!("http://{proxy}/v1beta/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_gemini["source"], "gemini");
+
+    // 6. Unknown route on shared `/` still fails closed with 403
+    let unknown = client
+        .post(format!("http://{proxy}/v1/not-an-llm-endpoint"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 403);
 }

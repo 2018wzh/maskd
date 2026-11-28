@@ -284,7 +284,7 @@ async fn structural_booleans_and_scan_all_strings_coverage() {
 
     // 1. Responses `"background" : true` (with whitespace!) must be rejected fail-closed with 400
     let bg_resp = client
-        .post(format!("http://{proxy}/openai/v1/responses"))
+        .post(format!("http://{proxy}/v1/responses"))
         .header("content-type", "application/json")
         .body(r#"{"model":"gpt-4.1","background" : true,"input":"hi"}"#)
         .send()
@@ -294,7 +294,7 @@ async fn structural_booleans_and_scan_all_strings_coverage() {
 
     // 2. Chat `"stream": true` inside a string value stays non-stream JSON, AND scans unknown fields & schema descriptions
     let chat_resp = client
-        .post(format!("http://{proxy}/openai/v1/chat/completions"))
+        .post(format!("http://{proxy}/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-4o",
             "x_custom_ext": "Ext secret sk-proj-ExtFieldSecret111",
@@ -322,7 +322,7 @@ async fn structural_booleans_and_scan_all_strings_coverage() {
 
     // 3. Anthropic plain-text document `source.data` + base64 PDF + `tool_use.input.{name,id}`
     let ant_resp = client
-        .post(format!("http://{proxy}/anthropic/v1/messages"))
+        .post(format!("http://{proxy}/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-sonnet-4-5",
             "max_tokens": 128,
@@ -513,7 +513,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     // 1. countTokens authenticated via `?key=...`
     let ct = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:countTokens?key={gkey}"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:countTokens?key={gkey}"
         ))
         .json(&serde_json::json!({
             "contents": [{"role":"user","parts":[{"text":"Count sk-proj-GeminiCountTokenSecret111"}]}]
@@ -527,7 +527,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     // 2. Non-stream generateContent authenticated via `x-goog-api-key`
     let g1 = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:generateContent"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -559,7 +559,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     });
     let g2 = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:generateContent"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -581,7 +581,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     // 4. Foreign continuationToken with clean text -> allowed as Partial; with secret -> fail-closed continuation_rewrite_conflict!
     let gf_clean = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:generateContent"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -599,7 +599,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
 
     let gf_conflict = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:generateContent"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -616,7 +616,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     // 5. :streamGenerateContent?alt=sse
     let g_sse = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -642,7 +642,7 @@ async fn gemini_native_generate_sse_array_count_tokens_thought_sig_and_continuat
     // 6. :streamGenerateContent WITHOUT alt=sse -> JSON array stream
     let g_arr = client
         .post(format!(
-            "http://{proxy}/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+            "http://{proxy}/v1beta/models/gemini-2.5-pro:streamGenerateContent"
         ))
         .header("x-goog-api-key", gkey)
         .json(&serde_json::json!({
@@ -716,7 +716,7 @@ async fn concurrent_mixed_streams_and_large_payload_isolation() {
             let key = format!("sk-tenant-{}", i % 3);
             let filler = if i == 0 { " padding".repeat(16_000) } else { String::new() };
             let r = c
-                .post(format!("http://{proxy}/openai/v1/chat/completions"))
+                .post(format!("http://{proxy}/v1/chat/completions"))
                 .header("authorization", format!("Bearer {key}"))
                 .header("x-maskd-session", format!("sess-{i}"))
                 .json(&serde_json::json!({

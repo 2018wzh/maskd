@@ -477,13 +477,12 @@ impl PostgresStore {
             .await
             .map_err(|e| pg_unavail(&e.to_string()))?;
         let latest: i64 = latest_row.get(0);
-        if let Some(exp) = expected_revision {
-            if exp != latest {
+        if let Some(exp) = expected_revision
+            && exp != latest {
                 return Err(MaskdError::RewriteConflict(format!(
                     "config revision conflict: expected {exp}, current {latest}"
                 )));
             }
-        }
         let rev_row = tx
             .query_one(
                 "INSERT INTO config_revisions (yaml_body, sha256_hex, published_by) VALUES ($1, $2, $3) RETURNING revision, created_at",

@@ -127,9 +127,9 @@ async fn require_auth(
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
     if matches!(*method, Method::POST | Method::PATCH | Method::DELETE) {
-        if used_cookie {
-            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if used_cookie
+            && let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+                && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
                     let origin_host = origin
                         .strip_prefix("https://")
                         .or_else(|| origin.strip_prefix("http://"))
@@ -139,8 +139,6 @@ async fn require_auth(
                         return Err((StatusCode::FORBIDDEN, "origin mismatch").into_response());
                     }
                 }
-            }
-        }
         let csrf = headers
             .get("x-csrf-token")
             .and_then(|v| v.to_str().ok())

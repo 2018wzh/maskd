@@ -167,39 +167,36 @@ pub async fn resolve_session(
     let mut explicit_selector: Option<String> = None;
 
     // 1. Check signed tenant/session headers if secret env is configured
-    if let Some(secret_env) = &cfg.privacy.signed_header_secret_env {
-        if let (Some(t), Some(p), Some(s), Some(ts), Some(sig)) = (
+    if let Some(secret_env) = &cfg.privacy.signed_header_secret_env
+        && let (Some(t), Some(p), Some(s), Some(ts), Some(sig)) = (
             hdr_str(headers, "x-maskd-tenant"),
             hdr_str(headers, "x-maskd-policy"),
             hdr_str(headers, "x-maskd-session"),
             hdr_str(headers, "x-maskd-timestamp"),
             hdr_str(headers, "x-maskd-signature"),
-        ) {
-            if let Ok(secret) = std::env::var(secret_env) {
+        )
+            && let Ok(secret) = std::env::var(secret_env) {
                 verify_signed_headers(&secret, t, p, s, ts, sig)?;
                 effective_subject = t.to_string();
                 explicit_selector = Some(validate_session_token(s)?);
             }
-        }
-    }
 
     // 2. Explicit session header (`X-Maskd-Session` or `X-Privacy-Session`)
-    if explicit_selector.is_none() {
-        if let Some(raw_s) = hdr_str(headers, &cfg.privacy.session_header)
+    if explicit_selector.is_none()
+        && let Some(raw_s) = hdr_str(headers, &cfg.privacy.session_header)
             .or_else(|| hdr_str(headers, "x-privacy-session"))
             .or_else(|| hdr_str(headers, "x-maskd-session"))
         {
             explicit_selector = Some(validate_session_token(raw_s)?);
         }
-    }
 
     // 3. Protocol native clues & `previous_response_id` / Gemini `continuationToken` lineage lookup
     let mut inherited_entry_ids = Vec::new();
     let mut foreign_continuation = false;
     let mut inherited_handle: Option<SessionHandle> = None;
     if let Some(ext) = extracted {
-        if let Some(prev_rid) = &ext.previous_response_id {
-            if let Some((lineage_sid, entries)) = vault
+        if let Some(prev_rid) = &ext.previous_response_id
+            && let Some((lineage_sid, entries)) = vault
                 .lookup_response_lineage(prev_rid, &effective_subject, upstream_id)
                 .await?
             {
@@ -210,7 +207,6 @@ pub async fn resolve_session(
                         .await?;
                 }
             }
-        }
         if let Some(ctok) = &ext.continuation_token {
             if let Some((lineage_sid, entries)) = vault
                 .lookup_continuation_token(ctok, &effective_subject, upstream_id)
@@ -240,18 +236,17 @@ pub async fn resolve_session(
     }
 
     // 4. Coding-agent native session headers (`session_id`, `session-id`, `thread-id`)
-    if explicit_selector.is_none() && inherited_handle.is_none() {
-        if let Some(agent_sess) = hdr_str(headers, "session_id")
+    if explicit_selector.is_none() && inherited_handle.is_none()
+        && let Some(agent_sess) = hdr_str(headers, "session_id")
             .or_else(|| hdr_str(headers, "session-id"))
             .or_else(|| hdr_str(headers, "thread-id"))
         {
             explicit_selector = Some(format!("agent_sess:{}", validate_session_token(agent_sess)?));
         }
-    }
 
     // 5. Inherited handle or mode fallback
-    if explicit_selector.is_none() {
-        if let Some(handle) = inherited_handle {
+    if explicit_selector.is_none()
+        && let Some(handle) = inherited_handle {
             return Ok(ResolvedSession {
                 handle,
                 inherited_entry_ids,
@@ -259,7 +254,6 @@ pub async fn resolve_session(
                 foreign_continuation,
             });
         }
-    }
     let (selector_str, returned_header) = match explicit_selector {
         Some(sel) => (sel.clone(), Some(sel)),
         None => match cfg.privacy.missing_session {
@@ -297,15 +291,15 @@ pub async fn resolve_session(
 }
 
 pub fn try_verify_signed_headers(cfg: &MaskdConfig, headers: &HeaderMap) -> Result<Option<(String, String, String)>> {
-    if let Some(secret_env) = &cfg.privacy.signed_header_secret_env {
-        if let (Some(t), Some(p), Some(s), Some(ts), Some(sig)) = (
+    if let Some(secret_env) = &cfg.privacy.signed_header_secret_env
+        && let (Some(t), Some(p), Some(s), Some(ts), Some(sig)) = (
             hdr_str(headers, "x-maskd-tenant"),
             hdr_str(headers, "x-maskd-policy"),
             hdr_str(headers, "x-maskd-session"),
             hdr_str(headers, "x-maskd-timestamp"),
             hdr_str(headers, "x-maskd-signature"),
-        ) {
-            if let Ok(secret) = std::env::var(secret_env) {
+        )
+            && let Ok(secret) = std::env::var(secret_env) {
                 verify_signed_headers(&secret, t, p, s, ts, sig)?;
                 return Ok(Some((
                     t.to_string(),
@@ -313,8 +307,6 @@ pub fn try_verify_signed_headers(cfg: &MaskdConfig, headers: &HeaderMap) -> Resu
                     validate_session_token(s)?,
                 )));
             }
-        }
-    }
     Ok(None)
 }
 

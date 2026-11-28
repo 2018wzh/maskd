@@ -242,11 +242,10 @@ impl MaskdStore {
     /// Lock-free L1 lookup for hot-path API key bypass / allowlist check.
     pub fn lookup_selector_cached(&self, hmac_candidates: &[[u8; 32]]) -> Option<KeySelectorRecord> {
         for cand in hmac_candidates {
-            if let Some(entry) = self.selector_cache.get(cand) {
-                if entry.enabled {
+            if let Some(entry) = self.selector_cache.get(cand)
+                && entry.enabled {
                     return Some(entry.value().clone());
                 }
-            }
         }
         None
     }

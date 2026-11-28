@@ -158,8 +158,8 @@ impl SyncDetector for SecretsDetector {
         for (name, re) in &tbl.patterns {
             if *name == "bearer_token" {
                 for caps in re.captures_iter(s) {
-                    if let Some(m) = caps.get(1) {
-                        if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                    if let Some(m) = caps.get(1)
+                        && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                             out.push(Span {
                                 start: rs,
                                 end: re_end,
@@ -169,7 +169,6 @@ impl SyncDetector for SecretsDetector {
                                 engine: DetectorEngine::Secrets,
                             });
                         }
-                    }
                 }
             } else {
                 for m in re.find_iter(s) {
@@ -191,8 +190,8 @@ impl SyncDetector for SecretsDetector {
         for caps in tbl.assign_context_re.captures_iter(s) {
             if let Some(val) = caps.get(1) {
                 let raw_val = val.as_str();
-                if shannon_entropy(raw_val.as_bytes()) >= 3.4 && !looks_like_placeholder(raw_val) {
-                    if let Some((rs, re_end)) = view.map_range(val.start(), val.end()) {
+                if shannon_entropy(raw_val.as_bytes()) >= 3.4 && !looks_like_placeholder(raw_val)
+                    && let Some((rs, re_end)) = view.map_range(val.start(), val.end()) {
                         out.push(Span {
                             start: rs,
                             end: re_end,
@@ -202,7 +201,6 @@ impl SyncDetector for SecretsDetector {
                             engine: DetectorEngine::Secrets,
                         });
                     }
-                }
             }
         }
 

@@ -153,15 +153,14 @@ pub fn rewrite_nested_json_string(
     for loc in locs {
         let uid = *base_unit_id;
         *base_unit_id += 1;
-        if let Some((_, reps)) = unit_replacements.iter().find(|(id, _)| *id == uid) {
-            if !reps.is_empty() {
+        if let Some((_, reps)) = unit_replacements.iter().find(|(id, _)| *id == uid)
+            && !reps.is_empty() {
                 span_reps.push(SpanReplacement {
                     quote_start: loc.quote_start,
                     quote_end: loc.quote_end,
                     new_decoded_value: apply_edits_to_str(&loc.decoded, reps),
                 });
             }
-        }
     }
     if span_reps.is_empty() {
         return Ok(None);

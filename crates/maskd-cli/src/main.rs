@@ -175,7 +175,7 @@ async fn main() -> Result<()> {
                 }
             }
             println!(
-                "maskd local starting: proxy={} admin={} store=sqlite({}) opf={}\n  export ANTHROPIC_BASE_URL=http://{}/anthropic\n  export OPENAI_BASE_URL=http://{}/openai/v1\n  export GEMINI_API_BASE_URL=http://{}/gemini",
+                "maskd local starting: proxy={} admin={} store=sqlite({}) opf={}\n  export ANTHROPIC_BASE_URL=http://{}\n  export OPENAI_BASE_URL=http://{}/v1\n  export GEMINI_API_BASE_URL=http://{}",
                 cfg.listen,
                 cfg.admin.listen,
                 cfg.store.sqlite_core_path.display(),
@@ -244,8 +244,8 @@ fn load_master_keyring(cfg: &MaskdConfig, persist_local: bool) -> Result<MasterK
     let mut bytes16 = [0u8; 16];
     bytes16.copy_from_slice(&hash[..16]);
     let ds = Uuid::from_bytes(bytes16);
-    if let Some(file) = &cfg.session.master_key_file {
-        if file.exists() {
+    if let Some(file) = &cfg.session.master_key_file
+        && file.exists() {
             let s = std::fs::read_to_string(file)
                 .with_context(|| format!("reading master_key_file {}", file.display()))?;
             let trimmed = s.trim();
@@ -253,15 +253,13 @@ fn load_master_keyring(cfg: &MaskdConfig, persist_local: bool) -> Result<MasterK
                 return Ok(MasterKeyring::from_passphrase_or_hex(ds, trimmed));
             }
         }
-    }
-    if let Some(env_name) = &cfg.session.master_key_env {
-        if let Ok(val) = std::env::var(env_name) {
+    if let Some(env_name) = &cfg.session.master_key_env
+        && let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 return Ok(MasterKeyring::from_passphrase_or_hex(ds, trimmed));
             }
         }
-    }
     if !persist_local {
         let mut eph = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut eph);
@@ -573,12 +571,11 @@ fn decode_pem_blocks_with_label(pem: &str, wanted: &[&str]) -> Result<Vec<(Strin
     for line in pem.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("-----BEGIN ") {
-            if let Some(lbl) = rest.strip_suffix("-----") {
-                if wanted.contains(&lbl) {
+            if let Some(lbl) = rest.strip_suffix("-----")
+                && wanted.contains(&lbl) {
                     cur_label = Some(lbl.to_string());
                     b64.clear();
                 }
-            }
         } else if let Some(lbl) = &cur_label {
             if trimmed == format!("-----END {lbl}-----") {
                 let decoded = base64::engine::general_purpose::STANDARD

@@ -175,8 +175,8 @@ impl StreamRestorer {
                     if let Some(suf_rel) = memchr::memmem::find(&after_prefix[..search_lim], &suffix) {
                         let cand_end = cand_start + prefix.len() + suf_rel + suffix.len();
                         let candidate = &data[cand_start..cand_end];
-                        if is_valid_alias_body(&after_prefix[..suf_rel]) {
-                            if let Ok(cand_str) = std::str::from_utf8(candidate) {
+                        if is_valid_alias_body(&after_prefix[..suf_rel])
+                            && let Ok(cand_str) = std::str::from_utf8(candidate) {
                                 if let Some(original) = entries.get(cand_str) {
                                     push_restored_value(
                                         &mut self.emitted_bytes,
@@ -192,7 +192,6 @@ impl StreamRestorer {
                                     self.unknown_placeholders_seen += 1;
                                 }
                             }
-                        }
                         push_emitted(&mut self.emitted_bytes, max_out, &mut out, &prefix)?;
                         pos = cand_start + prefix.len();
                     } else if data.len() - cand_start < MAX_ALIAS_BYTES {

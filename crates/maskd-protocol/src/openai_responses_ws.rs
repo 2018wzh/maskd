@@ -195,24 +195,21 @@ impl ResponsesWsMux {
                 .get("previous_response_id")
                 .or_else(|| val.get("target_response_id"))
                 .and_then(|v| v.as_str())
-            {
-                if let Some(ps) = self
+                && let Some(ps) = self
                     .pending_steers
                     .iter_mut()
                     .find(|p| p.target_response_id == target_id && !p.accepted)
                 {
                     ps.accepted = true;
                 }
-            }
         } else if ev_type == "response.steer.rejected" || ev_type == "error" {
             // Restore any aliases inside error/required_input echo using latest active map
             if let Some(ps) = self.pending_steers.last() {
                 ps.restore_map.restore_json_value(&mut val)?;
-            } else if let Some(sid) = &stream_id {
-                if let Some(rest) = self.stream_restorers.get(sid) {
+            } else if let Some(sid) = &stream_id
+                && let Some(rest) = self.stream_restorers.get(sid) {
                     let _ = rest;
                 }
-            }
             if ev_type == "response.steer.rejected" && !self.pending_steers.is_empty() {
                 self.pending_steers.pop();
             }
@@ -221,8 +218,8 @@ impl ResponsesWsMux {
 
         let mut new_lineage_to_commit: Option<(String, Option<String>)> = None;
 
-        if ev_type == "response.created" {
-            if let Some(rid) = &resp_id {
+        if ev_type == "response.created"
+            && let Some(rid) = &resp_id {
                 let parent_id = val
                     .get("response")
                     .and_then(|r| r.get("previous_response_id"))
@@ -254,7 +251,6 @@ impl ResponsesWsMux {
                     new_lineage_to_commit = Some((rid.clone(), parent_id));
                 }
             }
-        }
 
         // Lookup restorer for this event
         let key = stream_id
@@ -282,16 +278,13 @@ impl ResponsesWsMux {
         }
 
         // Preserve parent lineage if source response ends as incomplete/steered
-        if ev_type == "response.incomplete" {
-            if let Some(rid) = &resp_id {
-                if let Some(msg) = val.get("response").and_then(|r| r.get("incomplete_details")).and_then(|d| d.get("reason")).and_then(|s| s.as_str()) {
-                    if msg == "steered" {
+        if ev_type == "response.incomplete"
+            && let Some(rid) = &resp_id
+                && let Some(msg) = val.get("response").and_then(|r| r.get("incomplete_details")).and_then(|d| d.get("reason")).and_then(|s| s.as_str())
+                    && msg == "steered" {
                         // Keep lineage intact for successor steer
                         let _ = rid;
                     }
-                }
-            }
-        }
 
         let _ = RestoreChannelMode::PlainText;
         let _ = apply_rewrite_plan;

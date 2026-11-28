@@ -8,47 +8,148 @@ on:
 permissions:
   contents: write
 
+env:
+  WASM_BINDGEN_VERSION: "0.2.130"
+
 jobs:
-  release-linux-x86_64:
-    name: Build & Publish Linux x86_64 Bundle
+  build-admin-ui:
+    name: Build Embedded Admin UI (wasm32)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/maskd-admin-ui
+      - name: Install prebuilt wasm-bindgen CLI
+        run: |
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/wbg.tar.gz
+          tar -xzf /tmp/wbg.tar.gz -C /tmp
+          chmod +x "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
+          echo "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Build Admin UI WASM bundle
+        run: ./scripts/build-ui.sh
+      - name: Upload Admin UI dist bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-ui-dist
+          path: crates/maskd-admin-api/dist
+          retention-days: 1
 
-      - name: Install build dependencies
+  build-release:
+    name: Build ${{ matrix.target_name }}
+    needs: [build-admin-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_name: linux-x86_64
+            os: ubuntu-latest
+            archive: tar.gz
+            build_worker: true
+          - target_name: linux-aarch64
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            build_worker: true
+          - target_name: macos-aarch64
+            os: macos-latest
+            archive: tar.gz
+            build_worker: true
+          - target_name: windows-x86_64
+            os: windows-latest
+            archive: zip
+            build_worker: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download Admin UI dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: admin-ui-dist
+          path: crates/maskd-admin-api/dist
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake g++ git ninja-build pkg-config libssl-dev
 
-      - name: Build portable Linux x86_64 maskd binary
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Build release maskd binary
         env:
           RUSTFLAGS: ""
         run: cargo build --release --bin maskd
 
       - name: Build portable C++ opf-worker
+        if: matrix.build_worker
         run: |
           cmake -B worker/opf-worker/build -S worker/opf-worker -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPF_PORTABLE=ON
-          cmake --build worker/opf-worker/build --target opf-worker -j $(nproc)
+          cmake --build worker/opf-worker/build --target opf-worker -j
 
-      - name: Package release archive
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
         run: |
-          PKG_DIR="maskd-${GITHUB_REF_NAME}-linux-x86_64"
+          set -euo pipefail
+          PKG_DIR="maskd-${GITHUB_REF_NAME}-${{ matrix.target_name }}"
           mkdir -p "$PKG_DIR/bin" "$PKG_DIR/lib" "$PKG_DIR/configs"
           cp target/release/maskd "$PKG_DIR/bin/"
           cp worker/opf-worker/build/opf-worker "$PKG_DIR/bin/"
-          find worker/opf-worker/build -type f,l -name 'libggml*.so*' -exec cp -a {} "$PKG_DIR/lib/" \;
+          find worker/opf-worker/build \( -type f -o -type l \) \( -name 'libggml*.so*' -o -name 'libggml*.dylib' \) -exec cp -a {} "$PKG_DIR/lib/" \;
           cp configs/*.yaml "$PKG_DIR/configs/"
           cp -r docs "$PKG_DIR/"
           cp README.md LICENSE CHANGELOG.md "$PKG_DIR/"
           tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
-          sha256sum "${PKG_DIR}.tar.gz" > SHA256SUMS.txt
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $pkgDir = "maskd-$env:GITHUB_REF_NAME-${{ matrix.target_name }}"
+          New-Item -ItemType Directory -Force -Path "$pkgDir/bin", "$pkgDir/configs" | Out-Null
+          Copy-Item target/release/maskd.exe "$pkgDir/bin/"
+          Copy-Item configs/*.yaml "$pkgDir/configs/"
+          Copy-Item -Recurse docs "$pkgDir/docs"
+          Copy-Item README.md, LICENSE, CHANGELOG.md "$pkgDir/"
+          Compress-Archive -Path $pkgDir -DestinationPath "$pkgDir.zip"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_name }}
+          path: |
+            maskd-*.tar.gz
+            maskd-*.zip
+          retention-days: 1
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum maskd-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            maskd-*-linux-x86_64.tar.gz
-            SHA256SUMS.txt
+            dist/maskd-*
+            dist/SHA256SUMS.txt

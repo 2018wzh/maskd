@@ -128,8 +128,8 @@ impl SyncDetector for CommonPiiDetector {
             }
 
             for m in re.url.find_iter(s) {
-                if is_sensitive_url(m.as_str()) {
-                    if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                if is_sensitive_url(m.as_str())
+                    && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                         out.push(Span {
                             start: rs,
                             end: re_end,
@@ -139,15 +139,14 @@ impl SyncDetector for CommonPiiDetector {
                             engine: DetectorEngine::CommonRules,
                         });
                     }
-                }
             }
         }
 
         if has_dot {
             for m in re.ipv4.find_iter(s) {
-                if let Ok(ip) = m.as_str().parse::<Ipv4Addr>() {
-                    if is_sensitive_ipv4(ip) {
-                        if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                if let Ok(ip) = m.as_str().parse::<Ipv4Addr>()
+                    && is_sensitive_ipv4(ip)
+                        && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                             out.push(Span {
                                 start: rs,
                                 end: re_end,
@@ -157,8 +156,6 @@ impl SyncDetector for CommonPiiDetector {
                                 engine: DetectorEngine::CommonRules,
                             });
                         }
-                    }
-                }
             }
         }
 
@@ -176,8 +173,8 @@ impl SyncDetector for CommonPiiDetector {
                 }
             }
             for m in re.ipv6.find_iter(s) {
-                if m.as_str().parse::<Ipv6Addr>().is_ok() {
-                    if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
+                if m.as_str().parse::<Ipv6Addr>().is_ok()
+                    && let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
                         out.push(Span {
                             start: rs,
                             end: re_end,
@@ -187,7 +184,6 @@ impl SyncDetector for CommonPiiDetector {
                             engine: DetectorEngine::CommonRules,
                         });
                     }
-                }
             }
         }
 
@@ -207,8 +203,8 @@ impl SyncDetector for CommonPiiDetector {
                 }
             }
             for m in re.unix_home_prefix.find_iter(s) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    if !sensitive_ranges.iter().any(|&(ss, se)| rs >= ss && re_end <= se) {
+                if let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+                    && !sensitive_ranges.iter().any(|&(ss, se)| rs >= ss && re_end <= se) {
                         out.push(Span {
                             start: rs,
                             end: re_end,
@@ -218,7 +214,6 @@ impl SyncDetector for CommonPiiDetector {
                             engine: DetectorEngine::CommonRules,
                         });
                     }
-                }
             }
         }
 
@@ -238,8 +233,8 @@ impl SyncDetector for CommonPiiDetector {
                 }
             }
             for m in re.win_home_prefix.find_iter(s) {
-                if let Some((rs, re_end)) = view.map_range(m.start(), m.end()) {
-                    if !sensitive_ranges.iter().any(|&(ss, se)| rs >= ss && re_end <= se) {
+                if let Some((rs, re_end)) = view.map_range(m.start(), m.end())
+                    && !sensitive_ranges.iter().any(|&(ss, se)| rs >= ss && re_end <= se) {
                         out.push(Span {
                             start: rs,
                             end: re_end,
@@ -249,7 +244,6 @@ impl SyncDetector for CommonPiiDetector {
                             engine: DetectorEngine::CommonRules,
                         });
                     }
-                }
             }
         }
 

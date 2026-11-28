@@ -30,12 +30,11 @@ fn App() -> Element {
     // Check existing session on load
     use_effect(move || {
         spawn(async move {
-            if let Ok(resp) = Request::get("/admin/v1/me").send().await {
-                if resp.ok() {
-                    if let Ok(me) = resp.json::<LoginResp>().await {
-                        logged_in.set(Some(me));
-                    }
-                }
+            if let Ok(resp) = Request::get("/admin/v1/me").send().await
+                && resp.ok()
+                && let Ok(me) = resp.json::<LoginResp>().await
+            {
+                logged_in.set(Some(me));
             }
         });
     });
@@ -43,10 +42,10 @@ fn App() -> Element {
     let toggle_theme = move |_| {
         let next = !dark_mode();
         dark_mode.set(next);
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            if let Some(el) = doc.document_element() {
-                let _ = el.set_attribute("data-theme", if next { "dark" } else { "light" });
-            }
+        if let Some(doc) = web_sys::window().and_then(|w| w.document())
+            && let Some(el) = doc.document_element()
+        {
+            let _ = el.set_attribute("data-theme", if next { "dark" } else { "light" });
         }
     };
 
@@ -192,20 +191,20 @@ fn OverviewPage() -> Element {
 
     let refresh = move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/overview").send().await {
-                if let Ok(d) = r.json::<AdminOverviewDto>().await {
-                    overview.set(Some(d));
-                }
+            if let Ok(r) = Request::get("/admin/v1/overview").send().await
+                && let Ok(d) = r.json::<AdminOverviewDto>().await
+            {
+                overview.set(Some(d));
             }
-            if let Ok(r) = Request::get("/admin/v1/requests?limit=15").send().await {
-                if let Ok(d) = r.json::<Vec<RequestDiagDto>>().await {
-                    diags.set(d);
-                }
+            if let Ok(r) = Request::get("/admin/v1/requests?limit=15").send().await
+                && let Ok(d) = r.json::<Vec<RequestDiagDto>>().await
+            {
+                diags.set(d);
             }
         });
     };
 
-    use_effect(move || refresh());
+    use_effect(refresh);
 
     let Some(ov) = overview() else {
         return rsx! { div { class: "md3-card", "正在加载遥测数据..." } };
@@ -285,14 +284,14 @@ fn KeysPage(csrf: String, on_msg: EventHandler<String>) -> Element {
 
     let reload = move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/key-selectors").send().await {
-                if let Ok(list) = r.json::<Vec<KeySelectorDto>>().await {
-                    keys.set(list);
-                }
+            if let Ok(r) = Request::get("/admin/v1/key-selectors").send().await
+                && let Ok(list) = r.json::<Vec<KeySelectorDto>>().await
+            {
+                keys.set(list);
             }
         });
     };
-    use_effect(move || reload());
+    use_effect(reload);
 
     let csrf_add = csrf.clone();
     let add_key = move |_| {
@@ -305,15 +304,17 @@ fn KeysPage(csrf: String, on_msg: EventHandler<String>) -> Element {
         };
         let c = csrf_add.clone();
         spawn(async move {
-            if let Ok(b) = Request::post("/admin/v1/key-selectors").header("x-csrf-token", &c).json(&req) {
-                if let Ok(r) = b.send().await {
-                    if r.ok() {
-                        raw_key.set(String::new());
-                        on_msg.call("已计算 HMAC 指纹并加入启用名单（原文已丢弃）".into());
-                        reload();
-                    } else {
-                        on_msg.call(format!("添加失败: HTTP {}", r.status()));
-                    }
+            if let Ok(b) = Request::post("/admin/v1/key-selectors")
+                .header("x-csrf-token", &c)
+                .json(&req)
+                && let Ok(r) = b.send().await
+            {
+                if r.ok() {
+                    raw_key.set(String::new());
+                    on_msg.call("已计算 HMAC 指纹并加入启用名单（原文已丢弃）".into());
+                    reload();
+                } else {
+                    on_msg.call(format!("添加失败: HTTP {}", r.status()));
                 }
             }
         });
@@ -380,18 +381,18 @@ fn PoliciesPage(csrf: String, on_msg: EventHandler<String>) -> Element {
 
     let load = move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/config/revisions").send().await {
-                if let Ok(list) = r.json::<Vec<ConfigRevisionDto>>().await {
-                    if let Some(first) = list.first() {
-                        current_rev.set(Some(first.revision));
-                        yaml_text.set(first.yaml_body.clone());
-                    }
-                    history.set(list);
+            if let Ok(r) = Request::get("/admin/v1/config/revisions").send().await
+                && let Ok(list) = r.json::<Vec<ConfigRevisionDto>>().await
+            {
+                if let Some(first) = list.first() {
+                    current_rev.set(Some(first.revision));
+                    yaml_text.set(first.yaml_body.clone());
                 }
+                history.set(list);
             }
         });
     };
-    use_effect(move || load());
+    use_effect(load);
 
     let validate = move |_| {
         let req = PolicyPublishReq {
@@ -399,14 +400,14 @@ fn PoliciesPage(csrf: String, on_msg: EventHandler<String>) -> Element {
             yaml_body: yaml_text(),
         };
         spawn(async move {
-            if let Ok(b) = Request::post("/admin/v1/config/validate").json(&req) {
-                if let Ok(r) = b.send().await {
-                    if r.ok() {
-                        on_msg.call("YAML 策略与内存预算校验通过".into());
-                    } else {
-                        let txt = r.text().await.unwrap_or_default();
-                        on_msg.call(format!("校验失败: {txt}"));
-                    }
+            if let Ok(b) = Request::post("/admin/v1/config/validate").json(&req)
+                && let Ok(r) = b.send().await
+            {
+                if r.ok() {
+                    on_msg.call("YAML 策略与内存预算校验通过".into());
+                } else {
+                    let txt = r.text().await.unwrap_or_default();
+                    on_msg.call(format!("校验失败: {txt}"));
                 }
             }
         });
@@ -420,15 +421,17 @@ fn PoliciesPage(csrf: String, on_msg: EventHandler<String>) -> Element {
         };
         let c = csrf_pub.clone();
         spawn(async move {
-            if let Ok(b) = Request::post("/admin/v1/config/publish").header("x-csrf-token", &c).json(&req) {
-                if let Ok(r) = b.send().await {
-                    if r.ok() {
-                        on_msg.call("策略已原子发布并热切换生效".into());
-                        load();
-                    } else {
-                        let txt = r.text().await.unwrap_or_default();
-                        on_msg.call(format!("发布失败: {txt}"));
-                    }
+            if let Ok(b) = Request::post("/admin/v1/config/publish")
+                .header("x-csrf-token", &c)
+                .json(&req)
+                && let Ok(r) = b.send().await
+            {
+                if r.ok() {
+                    on_msg.call("策略已原子发布并热切换生效".into());
+                    load();
+                } else {
+                    let txt = r.text().await.unwrap_or_default();
+                    on_msg.call(format!("发布失败: {txt}"));
                 }
             }
         });
@@ -459,6 +462,7 @@ fn PoliciesPage(csrf: String, on_msg: EventHandler<String>) -> Element {
                             td {
                                 button {
                                     class: "md3-btn md3-btn-tonal",
+                                    style: "white-space:nowrap",
                                     onclick: move |_| yaml_text.set(rev.yaml_body.clone()),
                                     "载入编辑区"
                                 }
@@ -488,13 +492,15 @@ fn DictsPage(csrf: String, on_msg: EventHandler<String>) -> Element {
         let c = csrf.clone();
         spawn(async move {
             let req = DictionaryUpdateReq { terms };
-            if let Ok(b) = Request::post("/admin/v1/dictionary").header("x-csrf-token", &c).json(&req) {
-                if let Ok(r) = b.send().await {
-                    if r.ok() {
-                        on_msg.call("双数组 Aho-Corasick 词典已无锁热更新".into());
-                    } else {
-                        on_msg.call("更新失败".into());
-                    }
+            if let Ok(b) = Request::post("/admin/v1/dictionary")
+                .header("x-csrf-token", &c)
+                .json(&req)
+                && let Ok(r) = b.send().await
+            {
+                if r.ok() {
+                    on_msg.call("双数组 Aho-Corasick 词典已无锁热更新".into());
+                } else {
+                    on_msg.call("更新失败".into());
                 }
             }
         });
@@ -516,14 +522,14 @@ fn SessionsPage(csrf: String, on_msg: EventHandler<String>) -> Element {
     let mut sessions = use_signal(Vec::<SessionSummaryDto>::new);
     let reload = move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/sessions").send().await {
-                if let Ok(list) = r.json::<Vec<SessionSummaryDto>>().await {
-                    sessions.set(list);
-                }
+            if let Ok(r) = Request::get("/admin/v1/sessions").send().await
+                && let Ok(list) = r.json::<Vec<SessionSummaryDto>>().await
+            {
+                sessions.set(list);
             }
         });
     };
-    use_effect(move || reload());
+    use_effect(reload);
 
     rsx! {
         div { class: "md3-card",
@@ -551,11 +557,11 @@ fn SessionsPage(csrf: String, on_msg: EventHandler<String>) -> Element {
                                             move |_| {
                                                 let c2 = c.clone();
                                                 spawn(async move {
-                                                    if let Ok(r) = Request::delete(&format!("/admin/v1/sessions/{sid}")).header("x-csrf-token", &c2).send().await {
-                                                        if r.ok() {
-                                                            on_msg.call("会话已撤销并清除密文映射".into());
-                                                            reload();
-                                                        }
+                                                    if let Ok(r) = Request::delete(&format!("/admin/v1/sessions/{sid}")).header("x-csrf-token", &c2).send().await
+                                                        && r.ok()
+                                                    {
+                                                        on_msg.call("会话已撤销并清除密文映射".into());
+                                                        reload();
                                                     }
                                                 });
                                             }
@@ -577,10 +583,10 @@ fn WorkersPage() -> Element {
     let mut info = use_signal(|| Option::<WorkerStatusDto>::None);
     use_effect(move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/workers").send().await {
-                if let Ok(w) = r.json::<WorkerStatusDto>().await {
-                    info.set(Some(w));
-                }
+            if let Ok(r) = Request::get("/admin/v1/workers").send().await
+                && let Ok(w) = r.json::<WorkerStatusDto>().await
+            {
+                info.set(Some(w));
             }
         });
     });
@@ -605,10 +611,10 @@ fn SandboxAuditPage(csrf: String, on_msg: EventHandler<String>) -> Element {
 
     use_effect(move || {
         spawn(async move {
-            if let Ok(r) = Request::get("/admin/v1/audit?limit=20").send().await {
-                if let Ok(a) = r.json::<Vec<AuditEventDto>>().await {
-                    audits.set(a);
-                }
+            if let Ok(r) = Request::get("/admin/v1/audit?limit=20").send().await
+                && let Ok(a) = r.json::<Vec<AuditEventDto>>().await
+            {
+                audits.set(a);
             }
         });
     });
@@ -621,13 +627,15 @@ fn SandboxAuditPage(csrf: String, on_msg: EventHandler<String>) -> Element {
         };
         let c = csrf.clone();
         spawn(async move {
-            if let Ok(b) = Request::post("/admin/v1/sandbox").header("x-csrf-token", &c).json(&req) {
-                if let Ok(r) = b.send().await {
-                    if let Ok(res) = r.json::<SandboxRunResp>().await {
-                        result.set(Some(res));
-                    } else {
-                        on_msg.call("沙盒执行失败".into());
-                    }
+            if let Ok(b) = Request::post("/admin/v1/sandbox")
+                .header("x-csrf-token", &c)
+                .json(&req)
+                && let Ok(r) = b.send().await
+            {
+                if let Ok(res) = r.json::<SandboxRunResp>().await {
+                    result.set(Some(res));
+                } else {
+                    on_msg.call("沙盒执行失败".into());
                 }
             }
         });

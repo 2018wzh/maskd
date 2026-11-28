@@ -93,8 +93,8 @@ pub fn apply_rewrite_plan(
     match plan {
         RewritePlan::DirectSpans(targets) => {
             for t in targets {
-                if let Some(ed) = edits.iter().find(|e| e.unit_id == t.unit_id) {
-                    if !ed.replacements.is_empty() {
+                if let Some(ed) = edits.iter().find(|e| e.unit_id == t.unit_id)
+                    && !ed.replacements.is_empty() {
                         span_reps.push(SpanReplacement {
                             quote_start: t.quote_start,
                             quote_end: t.quote_end,
@@ -104,7 +104,6 @@ pub fn apply_rewrite_plan(
                             ),
                         });
                     }
-                }
             }
         }
         RewritePlan::MixedTargets {
@@ -113,8 +112,8 @@ pub fn apply_rewrite_plan(
             ..
         } => {
             for t in direct {
-                if let Some(ed) = edits.iter().find(|e| e.unit_id == t.unit_id) {
-                    if !ed.replacements.is_empty() {
+                if let Some(ed) = edits.iter().find(|e| e.unit_id == t.unit_id)
+                    && !ed.replacements.is_empty() {
                         span_reps.push(SpanReplacement {
                             quote_start: t.quote_start,
                             quote_end: t.quote_end,
@@ -124,7 +123,6 @@ pub fn apply_rewrite_plan(
                             ),
                         });
                     }
-                }
             }
             for nt in nested_json {
                 let mut pairs: Vec<(usize, &[maskd_vault::TextReplacement])> = Vec::new();

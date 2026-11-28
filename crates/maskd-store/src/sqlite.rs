@@ -58,8 +58,8 @@ impl SqliteStore {
         stats_path: &Path,
         group_commit_ms: u64,
     ) -> Result<Self> {
-        if let Some(parent) = core_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = core_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     MaskdError::ServiceUnavailable {
                         code: "maskd_store_unavailable",
@@ -67,9 +67,8 @@ impl SqliteStore {
                     }
                 })?;
             }
-        }
-        if let Some(parent) = stats_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = stats_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     MaskdError::ServiceUnavailable {
                         code: "maskd_store_unavailable",
@@ -77,7 +76,6 @@ impl SqliteStore {
                     }
                 })?;
             }
-        }
 
         let core_w = open_core_conn(core_path, false)?;
         core_w.execute_batch(SQLITE_CORE_DDL).map_err(map_sql_err)?;
@@ -1229,13 +1227,12 @@ fn apply_job_in_tx(tx: &rusqlite::Transaction<'_>, job: &WriteJob) -> Result<Job
                     |r| r.get(0),
                 )
                 .map_err(map_sql_err)?;
-            if let Some(exp) = expected {
-                if *exp != latest {
+            if let Some(exp) = expected
+                && *exp != latest {
                     return Err(MaskdError::RewriteConflict(format!(
                         "config revision conflict: expected {exp}, current {latest}"
                     )));
                 }
-            }
             let now = Utc::now();
             tx.execute(
                 "INSERT INTO config_revisions (yaml_body, sha256_hex, published_by, created_at) VALUES (?1, ?2, ?3, ?4)",

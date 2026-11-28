@@ -62,28 +62,44 @@
 
 ## Quick Start
 
-### Option 1: Pre-built Release Binary (Linux `x86_64`)
+### Option 1: Pre-built Release Binaries (Linux, macOS, Windows)
 
-Download the latest archive from [GitHub Releases](https://github.com/2018wzh/maskd/releases):
+Download the archive for your platform from [GitHub Releases](https://github.com/2018wzh/maskd/releases) (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `windows-x86_64`). All release binaries bundle the embedded Admin Console UI.
 
+**Linux / macOS:**
 ```bash
 VERSION=v0.2.1
-curl -fSLO "https://github.com/2018wzh/maskd/releases/download/${VERSION}/maskd-${VERSION}-linux-x86_64.tar.gz"
-tar -xzf "maskd-${VERSION}-linux-x86_64.tar.gz"
-cd "maskd-${VERSION}-linux-x86_64"
+TARGET=linux-x86_64 # or linux-aarch64, macos-aarch64
+curl -fSLO "https://github.com/2018wzh/maskd/releases/download/${VERSION}/maskd-${VERSION}-${TARGET}.tar.gz"
+tar -xzf "maskd-${VERSION}-${TARGET}.tar.gz"
+cd "maskd-${VERSION}-${TARGET}"
 
 # Run locally in rules-only mode (no model download required)
 export MASKD_ADMIN_BOOTSTRAP="dev-admin-password"
 ./bin/maskd local --config ./configs/local.example.yaml --no-opf
 ```
 
-To enable the optional OPF neural detector, pull verified GGUF weights and start with `LD_LIBRARY_PATH` pointing to `./lib`:
+To enable the optional OPF neural detector on Linux/macOS, pull verified GGUF weights and point the dynamic linker to `./lib`:
 
 ```bash
 ./bin/maskd model pull --out-dir ./models/privacy-filter --quant q8
-export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"      # Linux
+export DYLD_LIBRARY_PATH="$PWD/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" # macOS
 ./bin/maskd local --config ./configs/local.example.yaml
 ```
+
+**Windows (`x86_64`, PowerShell):**
+```powershell
+$VERSION = "v0.2.1"
+Invoke-WebRequest "https://github.com/2018wzh/maskd/releases/download/$VERSION/maskd-$VERSION-windows-x86_64.zip" -OutFile "maskd.zip"
+Expand-Archive maskd.zip -DestinationPath .
+cd "maskd-$VERSION-windows-x86_64"
+
+$env:MASKD_ADMIN_BOOTSTRAP = "dev-admin-password"
+.\bin\maskd.exe local --config .\configs\local.example.yaml --no-opf
+```
+
+> **Platform note:** Deterministic rules, all 5 LLM protocols, AES-256-GCM Vault, SQLite/PostgreSQL, TLS, and the embedded Admin Console run natively on Linux, macOS, and Windows. The process-isolated C++ `opf-worker` is supported on Linux (`/dev/shm` + UDS), macOS (`$TMPDIR` + UDS), and Windows via WSL2/Docker.
 
 ### Option 2: Docker & Docker Compose
 
@@ -150,19 +166,21 @@ cargo build --release --bin maskd
 
 ### Compatibility Matrix
 
-| Agent / Client | Transport / Protocol | Verification | Default Local Route |
+`maskd` uses a **New API–style unified routing layout** by default: all protocol endpoints coexist on the same root base URL (`http://127.0.0.1:8787`), while still supporting per-protocol upstreams on that shared prefix or optional custom prefixes.
+
+| Agent / Client | Transport / Protocol | Verification | Default Local Base URL |
 |---|---|---|---|
-| **Claude Code** (`2.1.332`) | Anthropic `/v1/messages` SSE, `Read` tool, `thinking` signature replay, telemetry sink | Live verified (Rules & OPF `Q8_0`, 0 leaks) | `http://127.0.0.1:8787/anthropic` |
-| **Codex CLI** (`0.164.0`) | OpenAI Responses WebSocket & HTTP SSE, `zstd`, `apply_patch`, `exec_command` | Live verified (WS & HTTP, 0 leaks) | `http://127.0.0.1:8787/openai/v1` |
-| **Gemini Clients / SDKs** | Gemini Native `:generateContent`, `:streamGenerateContent` (SSE & JSON array), `:countTokens` | Integration tested (0 leaks) | `http://127.0.0.1:8787/gemini` |
-| **OpenCode / Aider / Cline / Roo Code** | OpenAI Chat / Anthropic SSE (`reasoning`, `refusal`, `tool_calls`) | Integration tested (0 leaks) | `http://127.0.0.1:8787/openai/v1` |
+| **Claude Code** (`2.1.332`) | Anthropic `/v1/messages` SSE, `Read` tool, `thinking` signature replay, telemetry sink | Live verified (Rules & OPF `Q8_0`, 0 leaks) | `http://127.0.0.1:8787` |
+| **Codex CLI** (`0.164.0`) | OpenAI Responses WebSocket & HTTP SSE, `zstd`, `apply_patch`, `exec_command` | Live verified (WS & HTTP, 0 leaks) | `http://127.0.0.1:8787/v1` |
+| **Gemini Clients / SDKs** | Gemini Native `:generateContent`, `:streamGenerateContent` (SSE & JSON array), `:countTokens` | Integration tested (0 leaks) | `http://127.0.0.1:8787` |
+| **OpenCode / Aider / Cline / Roo Code** | OpenAI Chat / Anthropic SSE (`reasoning`, `refusal`, `tool_calls`) | Integration tested (0 leaks) | `http://127.0.0.1:8787/v1` |
 | **Cursor IDE** | HTTPS cloud gateway routing (`api2.cursor.sh`) | Requires HTTPS `serve` endpoint | Deploy `maskd serve` with TLS |
 
 ### Client Configuration Snippets
 
 **Claude Code / Anthropic SDK:**
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 ```
 
 **Codex CLI (`~/.codex/config.toml`):**
@@ -172,19 +190,19 @@ model_provider = "maskd"
 
 [model_providers.maskd]
 name = "maskd Local Privacy Proxy"
-base_url = "http://127.0.0.1:8787/openai/v1"
+base_url = "http://127.0.0.1:8787/v1"
 env_key = "OPENAI_API_KEY"
 wire_api = "responses"
 ```
 
 **Gemini Native SDK / CLI:**
 ```bash
-export GEMINI_API_BASE_URL=http://127.0.0.1:8787/gemini
+export GEMINI_API_BASE_URL=http://127.0.0.1:8787
 ```
 
 **OpenAI-Compatible Agents (OpenCode / Aider / Cline / Roo Code):**
 ```bash
-export OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1
+export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 ```
 
 **Embedded Admin Console:** open `http://127.0.0.1:8788` (local mode) or `http://127.0.0.1:9090` (serve mode) and sign in with `admin` and `MASKD_ADMIN_BOOTSTRAP`.
@@ -280,7 +298,7 @@ Supported `EntityCategory` tags: `PERSON`, `PHONE`, `EMAIL`, `ADDRESS`, `ID_CARD
 
 | Surface | Endpoint | Description |
 |---|---|---|
-| **Proxy** | `/anthropic/*`, `/openai/*`, `/gemini/*` | Protocol-aware transparent LLM reverse proxy routes |
+| **Proxy (Unified Root)** | `/v1/chat/completions`, `/v1/responses` (HTTP & WS), `/v1/messages`, `/v1beta/models/*`, `/v1/models/*` | New API–style coexisting multi-protocol reverse proxy routes on `/` (or any shared custom prefix) |
 | **Utility API** | `POST /v1/detect` | Detect sensitive spans without mutating text (`{"text": "...", "policy": "default"}`) |
 | **Utility API** | `POST /v1/mask` | Mask text into a session vault (`{"text": "...", "session_id": "..."}`) |
 | **Utility API** | `POST /v1/unmask` | Restore masked text from the same session (`{"text": "...", "session_id": "..."}`) |

@@ -11,17 +11,24 @@ upstream:
   timeout_ms: 1800000
   follow_redirects: false
 routes:
+  # New API style: multiple protocol endpoints coexist on the shared root prefix `/`.
   - name: anthropic
-    prefix: /anthropic
+    prefix: /
     upstream: "https://api.anthropic.com"
     protocol: anthropic_messages
     policy: default
-  - name: openai
-    prefix: /openai
+  - name: openai-chat
+    prefix: /
     upstream: "https://api.openai.com"
+    protocol: openai_chat
+    policy: default
+  - name: openai-responses
+    prefix: /
+    upstream: "https://api.openai.com"
+    protocol: openai_responses
     policy: default
   - name: gemini
-    prefix: /gemini
+    prefix: /
     upstream: "https://generativelanguage.googleapis.com"
     protocol: gemini_native
     policy: default

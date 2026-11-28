@@ -202,8 +202,8 @@ impl SpanMerger {
 
         let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
         for cand in spans {
-            if let Some(last) = merged.last_mut() {
-                if cand.start < last.end {
+            if let Some(last) = merged.last_mut()
+                && cand.start < last.end {
                     // Overlap detected
                     if cand.start == last.start && cand.end == last.end {
                         // Exact same range: keep higher priority/confidence (already in `last` unless equal)
@@ -223,7 +223,6 @@ impl SpanMerger {
                     }
                     continue;
                 }
-            }
             merged.push(cand);
         }
 

@@ -23,8 +23,11 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
+    #[serde(rename = "openai_chat", alias = "open_ai_chat")]
     OpenAiChat,
+    #[serde(rename = "openai_responses", alias = "open_ai_responses")]
     OpenAiResponses,
+    #[serde(rename = "openai_responses_ws", alias = "open_ai_responses_ws")]
     OpenAiResponsesWs,
     AnthropicMessages,
     GeminiNative,

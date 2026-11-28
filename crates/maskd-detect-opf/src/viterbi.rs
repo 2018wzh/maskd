@@ -300,21 +300,19 @@ pub fn path_to_spans(
 
         match (tag, cat) {
             (BioesTag::S, Some(c)) => {
-                if let Some((s, e, ac, lp_sum, cnt)) = active.take() {
-                    if s < e {
+                if let Some((s, e, ac, lp_sum, cnt)) = active.take()
+                    && s < e {
                         spans.push(make_opf_span(s, e, ac, lp_sum, cnt));
                     }
-                }
                 if tok_start < tok_end {
                     spans.push(make_opf_span(tok_start, tok_end, c, tok_lp, 1));
                 }
             }
             (BioesTag::B, Some(c)) => {
-                if let Some((s, e, ac, lp_sum, cnt)) = active.take() {
-                    if s < e {
+                if let Some((s, e, ac, lp_sum, cnt)) = active.take()
+                    && s < e {
                         spans.push(make_opf_span(s, e, ac, lp_sum, cnt));
                     }
-                }
                 active = Some((tok_start, tok_end, c, tok_lp, 1));
             }
             (BioesTag::I, Some(c)) => {
@@ -342,20 +340,18 @@ pub fn path_to_spans(
                 }
             }
             _ => {
-                if let Some((s, e, ac, lp_sum, cnt)) = active.take() {
-                    if s < e {
+                if let Some((s, e, ac, lp_sum, cnt)) = active.take()
+                    && s < e {
                         spans.push(make_opf_span(s, e, ac, lp_sum, cnt));
                     }
-                }
             }
         }
     }
 
-    if let Some((s, e, ac, lp_sum, cnt)) = active.take() {
-        if s < e {
+    if let Some((s, e, ac, lp_sum, cnt)) = active.take()
+        && s < e {
             spans.push(make_opf_span(s, e, ac, lp_sum, cnt));
         }
-    }
     spans
 }
 

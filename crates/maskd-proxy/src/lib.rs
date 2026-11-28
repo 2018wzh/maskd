@@ -189,10 +189,10 @@ async fn handle_proxy_request(
             .into_response();
     }
 
-    // 1. Resolve route & upstream target (canonicalizing omitted `/v1` prefixes)
+    // 1. Resolve route & upstream target (New API style: multi-endpoint coexistence on shared prefix)
     let (upstream_base, downstream_path, route_protocol, route_policy_name) =
-        match resolve_route(&cfg, &uri_path) {
-            Some((u, d, p, pol)) => (u, canonicalize_downstream_path(&d), p, pol),
+        match resolve_route(&cfg, &method, &uri_path, is_ws_upgrade) {
+            Some(resolved) => resolved,
             None => {
                 let canon = canonicalize_downstream_path(&uri_path);
                 if is_passthrough_path(&method, &cfg.passthrough_paths, &uri_path, &canon) {
@@ -237,11 +237,10 @@ async fn handle_proxy_request(
         AuthDecision::Bypass { .. } => unreachable!(),
     };
 
-    if let Some(quota) = daily_quota {
-        if let Err(e) = enforce_daily_quota(&st, &subject_id, quota).await {
+    if let Some(quota) = daily_quota
+        && let Err(e) = enforce_daily_quota(&st, &subject_id, quota).await {
             return error_response(e, "quota", Some(request_id.to_string()));
         }
-    }
 
     // 3. Determine protocol (Responses WebSocket vs HTTP APIs)
     if is_ws_upgrade {
@@ -621,8 +620,8 @@ async fn handle_proxy_request(
             ProtocolKind::OpenAiResponses => {
                 match OpenAiResponsesAdapter::restore_non_stream(&up_bytes, &bundle.restore_map) {
                     Ok((b, maybe_rid)) => {
-                        if let Some(rid) = maybe_rid {
-                            if let Err(e) = st
+                        if let Some(rid) = maybe_rid
+                            && let Err(e) = st
                                 .vault
                                 .commit_response_lineage(
                                     &rid,
@@ -635,7 +634,6 @@ async fn handle_proxy_request(
                             {
                                 return error_response(e, "lineage_commit", Some(request_id.to_string()));
                             }
-                        }
                         b
                     }
                     Err(e) => return error_response(e, "restore", Some(request_id.to_string())),
@@ -669,8 +667,8 @@ async fn handle_proxy_request(
             ProtocolKind::GeminiNative => {
                 match GeminiAdapter::restore_non_stream(&up_bytes, &bundle.restore_map) {
                     Ok((b, maybe_cont, replays)) => {
-                        if let Some(ctok) = maybe_cont {
-                            if let Err(e) = st
+                        if let Some(ctok) = maybe_cont
+                            && let Err(e) = st
                                 .vault
                                 .commit_continuation_token(
                                     &ctok,
@@ -682,7 +680,6 @@ async fn handle_proxy_request(
                             {
                                 return error_response(e, "continuation_commit", Some(request_id.to_string()));
                             }
-                        }
                         for rep in replays {
                             if let Err(e) = st
                                 .vault
@@ -745,22 +742,20 @@ async fn handle_proxy_request(
     let mut resp = Response::builder().status(up_status);
     for (k, v) in up_resp_headers.iter() {
         let name = k.as_str();
-        if name != "content-length" && name != "transfer-encoding" && name != "content-encoding" {
-            if let (Ok(hn), Ok(hv)) = (
+        if name != "content-length" && name != "transfer-encoding" && name != "content-encoding"
+            && let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_bytes(v.as_bytes()),
             ) {
                 resp = resp.header(hn, hv);
             }
-        }
     }
     resp = resp.header("x-maskd-coverage", cov_str);
     resp = resp.header("x-maskd-request-id", request_id.to_string());
-    if let Some(sh) = resolved_sess.returned_session_header {
-        if let Ok(hv) = HeaderValue::from_str(&sh) {
+    if let Some(sh) = resolved_sess.returned_session_header
+        && let Ok(hv) = HeaderValue::from_str(&sh) {
             resp = resp.header("x-maskd-session", hv);
         }
-    }
     resp.body(Body::from(restored_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -865,8 +860,8 @@ async fn stream_and_restore_sse(
             // Persist lineage / signed blocks / continuationToken BEFORE flushing terminal frame!
             match &mut restorer {
                 ProtoRestorer::Responses(r) => {
-                    if let Some(rid) = r.observed_response_id.clone() {
-                        if st
+                    if let Some(rid) = r.observed_response_id.clone()
+                        && st
                             .vault
                             .commit_response_lineage(
                                 &rid,
@@ -880,7 +875,6 @@ async fn stream_and_restore_sse(
                         {
                             outcome = RequestOutcome::FailedAfterDispatch;
                         }
-                    }
                 }
                 ProtoRestorer::Anthropic(r) => {
                     for rep in r.completed_replays.drain(..) {
@@ -904,8 +898,8 @@ async fn stream_and_restore_sse(
                     }
                 }
                 ProtoRestorer::GeminiSse(r) => {
-                    if let Some(ctok) = r.observed_continuation_token.take() {
-                        if st
+                    if let Some(ctok) = r.observed_continuation_token.take()
+                        && st
                             .vault
                             .commit_continuation_token(
                                 &ctok,
@@ -918,7 +912,6 @@ async fn stream_and_restore_sse(
                         {
                             outcome = RequestOutcome::FailedAfterDispatch;
                         }
-                    }
                     if outcome == RequestOutcome::Completed {
                         for rep in r.completed_replays.drain(..) {
                             if st
@@ -942,8 +935,8 @@ async fn stream_and_restore_sse(
                     }
                 }
                 ProtoRestorer::GeminiArray(r) => {
-                    if let Some(ctok) = r.observed_continuation_token.take() {
-                        if st
+                    if let Some(ctok) = r.observed_continuation_token.take()
+                        && st
                             .vault
                             .commit_continuation_token(
                                 &ctok,
@@ -956,7 +949,6 @@ async fn stream_and_restore_sse(
                         {
                             outcome = RequestOutcome::FailedAfterDispatch;
                         }
-                    }
                     if outcome == RequestOutcome::Completed {
                         for rep in r.completed_replays.drain(..) {
                             if st
@@ -990,11 +982,10 @@ async fn stream_and_restore_sse(
                     ProtoRestorer::GeminiSse(r) => r.finish(),
                     ProtoRestorer::GeminiArray(r) => r.finish(),
                 };
-                if let Ok(t) = tail {
-                    if !t.is_empty() {
+                if let Ok(t) = tail
+                    && !t.is_empty() {
                         let _ = tx.send(Ok(Bytes::from(t))).await;
                     }
-                }
             }
         }
 
@@ -1037,14 +1028,13 @@ async fn stream_and_restore_sse(
     let mut resp = Response::builder().status(up_status);
     for (k, v) in up_resp_headers.iter() {
         let name = k.as_str();
-        if name != "content-length" && name != "transfer-encoding" && name != "content-encoding" {
-            if let (Ok(hn), Ok(hv)) = (
+        if name != "content-length" && name != "transfer-encoding" && name != "content-encoding"
+            && let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_bytes(v.as_bytes()),
             ) {
                 resp = resp.header(hn, hv);
             }
-        }
     }
     let ct = if is_gemini_array {
         "application/json; charset=utf-8"
@@ -1056,16 +1046,16 @@ async fn stream_and_restore_sse(
         .header("cache-control", "no-cache")
         .header("x-maskd-coverage", cov_str_hdr)
         .header("x-maskd-request-id", request_id.to_string());
-    if let Some(sh) = returned_session_header {
-        if let Ok(hv) = HeaderValue::from_str(&sh) {
+    if let Some(sh) = returned_session_header
+        && let Ok(hv) = HeaderValue::from_str(&sh) {
             resp = resp.header("x-maskd-session", hv);
         }
-    }
     resp.body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Zero-copy streaming pass-through for unselected API keys (`key_allowlist` bypass) & passthrough paths.
+#[allow(clippy::too_many_arguments)]
 async fn execute_zero_copy_bypass(
     st: &ProxyState,
     cfg: &ProxyConfig,
@@ -1143,14 +1133,13 @@ async fn execute_zero_copy_bypass(
     let mut resp = Response::builder().status(status);
     for (k, v) in headers.iter() {
         let name = k.as_str();
-        if !matches!(name, "transfer-encoding" | "connection") {
-            if let (Ok(hn), Ok(hv)) = (
+        if !matches!(name, "transfer-encoding" | "connection")
+            && let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_bytes(v.as_bytes()),
             ) {
                 resp = resp.header(hn, hv);
             }
-        }
     }
     resp = resp.header("x-maskd-coverage", "bypass");
     resp.body(Body::from_stream(up_resp.bytes_stream()))
@@ -1228,14 +1217,13 @@ async fn run_ws_bridge(
         "x-codex-beta-features",
         "x-codex-window-id",
     ].into_iter().chain(client_ip::FORWARDING_HEADERS) {
-        if let Some(val) = headers.get(hdr_name) {
-            if let (Ok(hn), Ok(hv)) = (
+        if let Some(val) = headers.get(hdr_name)
+            && let (Ok(hn), Ok(hv)) = (
                 tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(hdr_name.as_bytes()),
                 tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(val.as_bytes()),
             ) {
                 req_builder.headers_mut().insert(hn, hv);
             }
-        }
     }
     let up_ws = cfg.connect_websocket(req_builder)
         .await
@@ -1451,15 +1439,14 @@ async fn run_ws_bridge(
                                 let m = mux.lock().await;
                                 m.inherited_entries_for(prev)
                             };
-                            if inherited.is_empty() {
-                                if let Some((_, ids)) = st
+                            if inherited.is_empty()
+                                && let Some((_, ids)) = st
                                     .vault
                                     .lookup_response_lineage(prev, &session.subject_id, &session.upstream_id)
                                     .await?
                                 {
                                     inherited = ids;
                                 }
-                            }
                         }
                         let req_id = Uuid::new_v4();
                         let st_t0 = Instant::now();
@@ -2011,11 +1998,10 @@ async fn handle_utility_unmask(State(st): State<ProxyState>, req: Request) -> Re
             &rec.entry_id.to_string(),
             &rec.nonce,
             &rec.ciphertext,
-        ) {
-            if let Ok(s) = String::from_utf8(pt.to_vec()) {
+        )
+            && let Ok(s) = String::from_utf8(pt.to_vec()) {
                 map.insert(rec.alias, s);
             }
-        }
     }
     let rmap = AuthorizedRestoreMap::new(
         cfg.privacy.placeholder.prefix.as_bytes().to_vec(),
@@ -2031,35 +2017,152 @@ async fn handle_utility_unmask(State(st): State<ProxyState>, req: Request) -> Re
 
 // ---------- Helpers ----------
 
-fn resolve_route(
-    cfg: &MaskdConfig,
-    path: &str,
-) -> Option<(String, String, Option<ProtocolKind>, String)> {
-    // Longest matching prefix first
-    let mut best: Option<&maskd_core::RouteConfig> = None;
-    for r in &cfg.routes {
-        if (path == r.prefix || path.starts_with(&format!("{}/", r.prefix.trim_end_matches('/'))))
-            && best.map(|b| r.prefix.len() > b.prefix.len()).unwrap_or(true)
-        {
-            best = Some(r);
+fn match_route_prefix(prefix: &str, path: &str) -> Option<(usize, String)> {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        // Root prefix "/" matches every path without stripping the leading '/'
+        if path.starts_with('/') {
+            return Some((0, path.to_string()));
+        }
+        return None;
+    }
+    if path == trimmed {
+        return Some((trimmed.len(), "/".to_string()));
+    }
+    if let Some(rest) = path.strip_prefix(trimmed)
+        && rest.starts_with('/') {
+            return Some((trimmed.len(), rest.to_string()));
+        }
+    None
+}
+
+fn route_matches_protocol(route_proto: Option<ProtocolKind>, detected: ProtocolKind) -> Option<u8> {
+    match (route_proto, detected) {
+        (Some(rp), dp) if rp == dp => Some(3),
+        // Allow an `openai_responses` route to serve both HTTP/SSE and WebSocket `/v1/responses`
+        (Some(ProtocolKind::OpenAiResponses), ProtocolKind::OpenAiResponsesWs) => Some(2),
+        (None, _) => Some(1),
+        _ => None,
+    }
+}
+
+fn route_matches_passthrough(route_proto: Option<ProtocolKind>, downstream_path: &str) -> Option<u8> {
+    if downstream_path.starts_with("/v1beta/") {
+        match route_proto {
+            Some(ProtocolKind::GeminiNative) => Some(3),
+            None => Some(2),
+            _ => None,
+        }
+    } else if downstream_path.starts_with("/v1/models") {
+        match route_proto {
+            None => Some(3),
+            Some(ProtocolKind::OpenAiChat) => Some(2),
+            Some(ProtocolKind::OpenAiResponses) => Some(1),
+            _ => None,
+        }
+    } else {
+        match route_proto {
+            None => Some(2),
+            _ => None,
         }
     }
-    if let Some(r) = best {
-        let stripped = path
-            .strip_prefix(r.prefix.trim_end_matches('/'))
-            .unwrap_or(path);
-        let downstream_path = if stripped.is_empty() { "/" } else { stripped }.to_string();
-        let upstream = r
-            .upstream
-            .clone()
-            .unwrap_or_else(|| cfg.upstream.base_url.clone());
-        return Some((upstream, downstream_path, r.protocol, r.policy.clone()));
+}
+
+fn resolve_route(
+    cfg: &MaskdConfig,
+    method: &Method,
+    path: &str,
+    is_ws_upgrade: bool,
+) -> Option<(String, String, Option<ProtocolKind>, String)> {
+    // Collect all prefix matches and group by descending prefix specificity.
+    let mut matches: Vec<(usize, &maskd_core::RouteConfig, String)> = Vec::new();
+    for r in &cfg.routes {
+        if let Some((spec, stripped)) = match_route_prefix(&r.prefix, path) {
+            matches.push((spec, r, canonicalize_downstream_path(&stripped)));
+        }
     }
-    // Also allow direct root paths (/v1/... and Gemini /v1beta/...)
-    if path.starts_with("/v1/") || path.starts_with("/v1beta/") {
+    matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut idx = 0;
+    while idx < matches.len() {
+        let spec = matches[idx].0;
+        let group_start = idx;
+        while idx < matches.len() && matches[idx].0 == spec {
+            idx += 1;
+        }
+        let group = &matches[group_start..idx];
+        let downstream_path = &group[0].2;
+
+        // 1. Endpoint-driven protocol classification (New API multi-endpoint coexistence)
+        let detected = if is_ws_upgrade {
+            if downstream_path == "/v1/responses" {
+                Some(ProtocolKind::OpenAiResponsesWs)
+            } else {
+                None
+            }
+        } else {
+            classify_http_protocol(method, downstream_path, None)
+        };
+
+        if let Some(proto) = detected {
+            let mut best: Option<(u8, &maskd_core::RouteConfig)> = None;
+            for (_, r, _) in group {
+                if let Some(rank) = route_matches_protocol(r.protocol, proto)
+                    && best.map(|(br, _)| rank > br).unwrap_or(true) {
+                        best = Some((rank, *r));
+                    }
+            }
+            if let Some((_, r)) = best {
+                let upstream = r
+                    .upstream
+                    .clone()
+                    .unwrap_or_else(|| cfg.upstream.base_url.clone());
+                return Some((upstream, downstream_path.clone(), r.protocol, r.policy.clone()));
+            }
+        }
+
+        // 2. Explicit custom WebSocket route (e.g. prefix `/ws` with `protocol: openai_responses_ws`)
+        if is_ws_upgrade && spec > 0
+            && let Some((_, r, _)) = group
+                .iter()
+                .find(|(_, r, _)| r.protocol == Some(ProtocolKind::OpenAiResponsesWs))
+            {
+                let upstream = r
+                    .upstream
+                    .clone()
+                    .unwrap_or_else(|| cfg.upstream.base_url.clone());
+                return Some((upstream, downstream_path.clone(), r.protocol, r.policy.clone()));
+            }
+
+        // 3. Guarded passthrough routes (e.g. GET /v1/models, GET /v1beta/models)
+        if is_passthrough_path(method, &cfg.passthrough_paths, path, downstream_path) {
+            let mut best: Option<(u8, &maskd_core::RouteConfig)> = None;
+            for (_, r, _) in group {
+                if let Some(rank) = route_matches_passthrough(r.protocol, downstream_path)
+                    && best.map(|(br, _)| rank > br).unwrap_or(true) {
+                        best = Some((rank, *r));
+                    }
+            }
+            if let Some((_, r)) = best {
+                let upstream = r
+                    .upstream
+                    .clone()
+                    .unwrap_or_else(|| cfg.upstream.base_url.clone());
+                return Some((upstream, downstream_path.clone(), r.protocol, r.policy.clone()));
+            }
+        }
+    }
+
+    // Direct root paths (/v1/... and /v1beta/...) fallback to default upstream when not matched above
+    let canon = canonicalize_downstream_path(path);
+    if path.starts_with("/v1/")
+        || path.starts_with("/v1beta/")
+        || classify_http_protocol(method, &canon, None).is_some()
+        || (is_ws_upgrade && canon == "/v1/responses")
+    {
         return Some((
             cfg.upstream.base_url.clone(),
-            path.to_string(),
+            canon,
             None,
             "default".to_string(),
         ));
@@ -2070,7 +2173,7 @@ fn resolve_route(
 fn classify_http_protocol(
     method: &Method,
     path: &str,
-    route_proto: Option<ProtocolKind>,
+    _route_proto: Option<ProtocolKind>,
 ) -> Option<ProtocolKind> {
     if *method != Method::POST {
         return None;
@@ -2090,10 +2193,7 @@ fn classify_http_protocol(
     {
         return Some(ProtocolKind::GeminiNative);
     }
-    if route_proto == Some(ProtocolKind::GeminiNative) {
-        return None;
-    }
-    route_proto
+    None
 }
 
 fn canonicalize_downstream_path(path: &str) -> String {
@@ -2438,10 +2538,9 @@ pub fn error_response(err: MaskdError, stage: &str, request_id: Option<String>) 
     let status = StatusCode::from_u16(err.http_status_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = err.to_error_body(stage, request_id);
     let mut resp = (status, Json(body)).into_response();
-    if let Some(secs) = err.retry_after() {
-        if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+    if let Some(secs) = err.retry_after()
+        && let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
             resp.headers_mut().insert("retry-after", hv);
         }
-    }
     resp
 }

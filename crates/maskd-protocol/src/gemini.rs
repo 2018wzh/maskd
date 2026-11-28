@@ -31,9 +31,9 @@ impl GeminiAdapter {
         let mut continuation_token = None;
 
         let raw_str = std::str::from_utf8(raw).unwrap_or("");
-        if raw_str.contains("\"thoughtSignature\"") {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
-                if let Some(contents) = val.get("contents").and_then(|c| c.as_array()) {
+        if raw_str.contains("\"thoughtSignature\"")
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
+                && let Some(contents) = val.get("contents").and_then(|c| c.as_array()) {
                     for content in contents {
                         if let Some(parts) = content.get("parts").and_then(|p| p.as_array()) {
                             for part in parts {
@@ -55,8 +55,6 @@ impl GeminiAdapter {
                         }
                     }
                 }
-            }
-        }
 
         for loc in doc.strings {
             let p = loc.pointer.as_str();
@@ -524,8 +522,8 @@ impl GeminiJsonArrayRestorer {
                         b'{' => self.obj_depth += 1,
                         b'}' => {
                             self.obj_depth -= 1;
-                            if self.obj_depth == 0 {
-                                if let Some(start) = self.obj_start.take() {
+                            if self.obj_depth == 0
+                                && let Some(start) = self.obj_start.take() {
                                     let end = self.scan_pos + 1;
                                     let val: serde_json::Value =
                                         serde_json::from_slice(&self.buf[start..end]).map_err(|e| {
@@ -536,7 +534,6 @@ impl GeminiJsonArrayRestorer {
                                     self.emit_value(val, &mut out)?;
                                     consumed_until = end;
                                 }
-                            }
                         }
                         _ => {}
                     }
