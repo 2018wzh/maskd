@@ -18,7 +18,7 @@ members = [
     "crates/maskd-admin-api",
     "crates/maskd-cli",
 ]
-exclude = ["crates/maskd-admin-ui"]
+exclude = ["crates/maskd-admin-ui", "crates/maskd-napi"]
 
 [workspace.package]
 version = "0.4.0"

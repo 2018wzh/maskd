@@ -16,3 +16,4 @@ certs/
 /worker/opf-worker/build-cuda
 /crates/maskd-admin-api/dist/*.wasm
 /crates/maskd-admin-api/dist/*.js
+*.node

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **In-Process Engine and Node-API Addon**: Added `maskd-engine`, a library facade over the existing detection, vault, protocol-splicing, and SSE-restoration crates, plus `maskd-napi`, a `panic = "unwind"` Node-API addon built as its own workspace. Hosts that produce provider traffic themselves — Electron coding harnesses, SDK bridges — can now mask requests and restore responses without a listener, child process, or admin console. Rules-only by design: the OPF detector still requires the isolated worker. See `docs/napi-integration.md`.
+
 ## [0.4.0] - 2026-11-28
 
 ### Security

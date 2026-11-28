@@ -1,0 +1,36 @@
+[package]
+name = "maskd-napi"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Node-API bindings for the in-process maskd engine"
+repository = "https://github.com/2018wzh/maskd"
+publish = false
+
+# Standalone workspace on purpose: the root workspace builds with
+# `panic = "abort"`, and an addon loaded into a long-lived host process must
+# unwind so a Rust panic becomes a JS exception instead of killing the host.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+maskd-core = { path = "../maskd-core" }
+maskd-engine = { path = "../maskd-engine" }
+napi = { version = "3", default-features = false, features = ["napi6", "serde-json"] }
+napi-derive = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "none"

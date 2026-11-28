@@ -311,7 +311,10 @@ impl MaskEngine {
         }
 
         let output = self.detect(&session, &policy, &extracted.units).await?;
-        check_blocked(&policy, &output.spans_per_unit)?;
+        if let Err(error) = check_blocked(&policy, &output.spans_per_unit) {
+            self.stats.record_blocked();
+            return Err(error);
+        }
 
         let request_id = Uuid::new_v4();
         let bundle = self

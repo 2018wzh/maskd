@@ -185,6 +185,15 @@ cargo build --release --bin maskd
 | **OpenCode / Aider / Cline / Roo Code** | OpenAI Chat / Anthropic SSE (`reasoning`, `refusal`, `tool_calls`) | Integration tested (0 leaks) | `http://127.0.0.1:8787/v1` |
 | **Cursor IDE** | HTTPS cloud gateway routing (`api2.cursor.sh`) | Requires HTTPS `serve` endpoint | Deploy `maskd serve` with TLS |
 
+### In-Process Hosts (Node-API, no listener)
+
+A host that produces the provider traffic itself — an Electron coding harness, an SDK bridge — can
+run the same engine inside its own process instead of pointing a base URL at the proxy. The
+`maskd-napi` addon exposes `maskBody` / `openRestorer` / `restoreBody` over `maskd-engine`, so
+request masking and streaming restoration need no port, no child process, and no admin console.
+Rules-only detection; the ML detector still requires the isolated worker. See
+[docs/napi-integration.md](docs/napi-integration.md).
+
 ### Client Configuration Snippets
 
 **Claude Code / Anthropic SDK:**

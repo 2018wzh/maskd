@@ -1985,6 +1985,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "maskd-engine"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "maskd-core",
+ "maskd-crypto",
+ "maskd-detect-cn",
+ "maskd-detect-common",
+ "maskd-detect-core",
+ "maskd-detect-dict",
+ "maskd-detect-opf",
+ "maskd-detect-secrets",
+ "maskd-protocol",
+ "maskd-store",
+ "maskd-vault",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "maskd-protocol"
 version = "0.4.0"
 dependencies = [

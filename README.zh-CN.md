@@ -187,6 +187,13 @@ cargo build --release --bin maskd
 | **OpenCode / Aider / Cline / Roo Code** | OpenAI Chat / Anthropic SSE（`reasoning`、`refusal`、`tool_calls`） | 集成测试通过（零泄露） | `http://127.0.0.1:8787/v1` |
 | **Cursor IDE** | HTTPS 云端网关路由（`api2.cursor.sh`） | 需部署带 TLS 的 `serve` 端点 | 部署 `maskd serve` + TLS |
 
+### 进程内宿主接入（Node-API，无需监听端口）
+
+如果宿主自己产生模型请求（例如 Electron 编程助手、SDK 桥接层），可以把同一套引擎直接跑在宿主
+进程里，而不必把 base URL 指向代理。`maskd-napi` 插件通过 `maskd-engine` 暴露 `maskBody` /
+`openRestorer` / `restoreBody`：脱敏与流式还原都不需要端口、子进程或管理控制台。仅运行确定性规则，
+神经模型仍需独立的 worker 进程。详见 [docs/napi-integration.md](docs/napi-integration.md)。
+
 ### 客户端配置示例
 
 **Claude Code / Anthropic SDK：**
