@@ -11,6 +11,7 @@ members = [
     "crates/maskd-detect-secrets",
     "crates/maskd-detect-dict",
     "crates/maskd-detect-opf",
+    "crates/maskd-engine",
     "crates/maskd-protocol",
     "crates/maskd-proxy",
     "crates/maskd-admin-types",
