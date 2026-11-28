@@ -163,11 +163,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/DioxusLabs/dioxus/releases/download/${DIOXUS_CLI_VERSION}/${{ matrix.dx_asset }}" -o /tmp/dx.tar.gz
-          tar -xzf /tmp/dx.tar.gz -C /tmp
-          DX_BIN="$(find /tmp -maxdepth 3 -type f -name dx | head -n 1)"
+          DX_DIR="$RUNNER_TEMP/dx-extract"
+          mkdir -p "$HOME/.local/bin" "$DX_DIR"
+          curl -fsSL "https://github.com/DioxusLabs/dioxus/releases/download/${DIOXUS_CLI_VERSION}/${{ matrix.dx_asset }}" -o "$RUNNER_TEMP/dx.tar.gz"
+          tar -xzf "$RUNNER_TEMP/dx.tar.gz" -C "$DX_DIR"
+          DX_BIN="$(find "$DX_DIR" -type f -name dx | head -n 1)"
+          test -n "$DX_BIN"
           install -m 755 "$DX_BIN" "$HOME/.local/bin/dx"
+          "$HOME/.local/bin/dx" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install prebuilt Dioxus CLI (Windows)
