@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>maskd · 隐私遮蔽代理控制台</title>
   <link rel="stylesheet" href="/assets/md3.css" />
+  <script>
+    try {
+      const saved = localStorage.getItem('maskd_admin_theme');
+      if (saved === 'dark' || saved === 'light') {
+        document.documentElement.setAttribute('data-theme', saved);
+      }
+    } catch (_) {}
+  </script>
 </head>
 <body>
   <div id="main"></div>

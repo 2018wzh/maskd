@@ -76,6 +76,7 @@ pub struct ProxyState {
     pub opf_healthy_override: Arc<std::sync::atomic::AtomicBool>,
     pub metrics: ProxyMetrics,
     pub daily_usage: Arc<DashMap<(String, i32), Arc<AtomicU64>>>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl ProxyState {
@@ -106,6 +107,7 @@ impl ProxyState {
             opf_healthy_override: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             metrics: ProxyMetrics::new(),
             daily_usage: Arc::new(DashMap::new()),
+            started_at: chrono::Utc::now(),
         })
     }
 

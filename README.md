@@ -149,13 +149,18 @@ export LD_LIBRARY_PATH="$PWD/worker/opf-worker/build/third_party/privacy-filter.
 ```
 
 <details>
-<summary>Optional: rebuild the embedded WASM Admin UI bundle</summary>
+<summary>Optional: rebuild the embedded WASM Admin UI or native Desktop installers (Windows / macOS / Linux)</summary>
 
 ```bash
+# Embedded Web WASM Admin UI
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli
 ./scripts/build-ui.sh
 cargo build --release --bin maskd
+
+# Native Dioxus 0.7 Desktop App & OS Installers (.msi/.exe, .dmg, .deb/.AppImage)
+./scripts/build-desktop.sh     # macOS (.dmg) / Linux (.deb, .AppImage)
+# .\scripts\build-desktop.ps1  # Windows (.msi, .exe)
 ```
 
 </details>

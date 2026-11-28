@@ -1,0 +1,16 @@
+[application]
+name = "maskd-desktop"
+default_platform = "desktop"
+
+[bundle]
+identifier = "io.github.2018wzh.maskd.desktop"
+publisher = "maskd"
+icon = ["assets/icon.png"]
+copyright = "Copyright (c) 2026 maskd contributors"
+category = "DeveloperTool"
+short_description = "maskd - High-performance transparent LLM privacy reverse proxy console"
+long_description = "Native Material Design 3 desktop console for maskd, providing real-time telemetry, API key selector governance, policy publishing, dictionary hot-reload, session revocation, and redaction sandbox."
+
+[bundle.deb]
+depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+provides = ["maskd-desktop"]

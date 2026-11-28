@@ -10,11 +10,16 @@ use axum::{
     Json, Router,
 };
 use maskd_admin_types::*;
-use maskd_core::{MaskdConfig, PolicyConfig, Result, ScanUnit};
+use maskd_core::{
+    CoverageReport, CoverageStatus, MaskdConfig, PolicyConfig, RequestOutcome, Result, RuntimeMode,
+    ScanUnit, StoreKind,
+};
 use maskd_crypto::{hash_admin_password, verify_admin_password};
 use maskd_detect_dict::DictionaryEntry;
 use maskd_proxy::ProxyState;
-use maskd_store::{AdminSessionRecord, AdminUserRecord, AuditEventRecord, KeySelectorRecord};
+use maskd_store::{
+    AdminSessionRecord, AdminUserRecord, AuditEventRecord, KeySelectorRecord, RequestStatRecord,
+};
 use maskd_vault::{apply_edits_to_str, sha256_bytes, AuthorizedRestoreMap, RestoreChannelMode};
 use prometheus_client::encoding::text::encode;
 use rand::RngCore;
@@ -47,6 +52,8 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/admin/v1/login", post(login))
         .route("/admin/v1/logout", post(logout))
         .route("/admin/v1/me", get(me))
+        .route("/admin/v1/auth/password", post(change_password))
+        .route("/admin/v1/demo/seed", post(seed_demo_data_handler))
         .route("/admin/v1/overview", get(overview))
         .route(
             "/admin/v1/key-selectors",
@@ -195,12 +202,13 @@ async fn login(State(st): State<AdminState>, Json(req): Json<LoginReq>) -> Respo
     let token_hex = hex::encode(raw_tok);
     let csrf_token = hex::encode(csrf_raw);
 
+    let expires_at = chrono::Utc::now() + chrono::Duration::hours(12);
     let sess = AdminSessionRecord {
         token_hash: sha256_bytes(token_hex.as_bytes()),
         username: user.username.clone(),
         role: user.role.clone(),
         csrf_token: csrf_token.clone(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(12),
+        expires_at,
         revoked: false,
     };
     if st.proxy.store.create_admin_session(sess).await.is_err() {
@@ -221,6 +229,8 @@ async fn login(State(st): State<AdminState>, Json(req): Json<LoginReq>) -> Respo
             username: user.username,
             role: user.role,
             csrf_token,
+            session_token: Some(token_hex),
+            expires_at: expires_at.to_rfc3339(),
         }),
     )
         .into_response();
@@ -253,10 +263,225 @@ async fn me(State(st): State<AdminState>, headers: HeaderMap, method: Method) ->
             username: sess.username,
             role: sess.role,
             csrf_token: sess.csrf_token,
+            session_token: None,
+            expires_at: sess.expires_at.to_rfc3339(),
         })
         .into_response(),
         Err(r) => r,
     }
+}
+
+async fn change_password(
+    State(st): State<AdminState>,
+    headers: HeaderMap,
+    method: Method,
+    Json(req): Json<ChangePasswordReq>,
+) -> Response {
+    let sess = match require_auth(&st, &headers, &method, "viewer").await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if req.new_password.trim().len() < 8 {
+        return (StatusCode::BAD_REQUEST, "new password must be at least 8 characters")
+            .into_response();
+    }
+    let user = match st.proxy.store.get_admin_user(&sess.username).await {
+        Ok(Some(u)) if u.enabled => u,
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if !verify_admin_password(&req.current_password, &user.password_hash) {
+        return (StatusCode::UNAUTHORIZED, "current password incorrect").into_response();
+    }
+    let Ok(new_hash) = hash_admin_password(&req.new_password) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if st
+        .proxy
+        .store
+        .upsert_admin_user(AdminUserRecord {
+            username: user.username.clone(),
+            role: user.role,
+            password_hash: new_hash,
+            enabled: true,
+        })
+        .await
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let _ = st
+        .proxy
+        .store
+        .record_audit(AuditEventRecord {
+            event_id: Uuid::new_v4(),
+            actor: sess.username.clone(),
+            action: "admin_password_change".into(),
+            target_id: sess.username,
+            revision: None,
+            outcome: "ok".into(),
+            metadata_json: "{}".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn seed_demo_data_handler(
+    State(st): State<AdminState>,
+    headers: HeaderMap,
+    method: Method,
+) -> Response {
+    let sess = match require_auth(&st, &headers, &method, "admin").await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match seed_demo_dataset(&st, &sess.username).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Populate realistic multi-protocol telemetry, API key selectors, encrypted sessions,
+/// and audit events so the Admin Console visualizations can be previewed immediately.
+pub async fn seed_demo_dataset(st: &AdminState, actor: &str) -> Result<DemoSeedResp> {
+    let now = chrono::Utc::now();
+
+    // 1. Seed API key selectors (idempotent via stable demo keys -> HMAC fingerprints)
+    let demo_keys = [
+        ("sk-demo-prod-claude-001", "team-platform", "Claude Code · 研发主干", "default", Some(2_000_000)),
+        ("sk-demo-prod-codex-002", "team-backend", "Codex CLI · 后端组", "default", Some(1_500_000)),
+        ("sk-demo-prod-gemini-003", "team-ai-lab", "Gemini Native · 算法组", "default", Some(3_000_000)),
+        ("sk-demo-staging-004", "team-qa", "QA 沙盒验证 (停用)", "default", Some(200_000)),
+    ];
+    let mut keys_seeded = 0usize;
+    for (idx, (raw_key, subject, label, policy, quota)) in demo_keys.iter().enumerate() {
+        let (kid, hmac) = st.proxy.vault.active_selector_fingerprint(raw_key)?;
+        let rec = KeySelectorRecord {
+            id: Uuid::new_v4(),
+            key_id: kid,
+            key_hmac: hmac,
+            subject_id: (*subject).into(),
+            label: (*label).into(),
+            enabled: idx < 3,
+            policy_name: (*policy).into(),
+            daily_token_quota: *quota,
+            created_at: now - chrono::Duration::hours((4 - idx) as i64 * 6),
+        };
+        st.proxy.store.upsert_key_selector(rec).await?;
+        keys_seeded += 1;
+    }
+
+    // 2. Seed encrypted sessions (active + 1 revoked)
+    let demo_sessions = [
+        ("team-platform", "local-upstream", "claude-workspace-alpha", false),
+        ("team-backend", "local-upstream", "codex-pr-review-842", false),
+        ("team-ai-lab", "local-upstream", "gemini-rag-pipeline", false),
+        ("team-platform", "local-upstream", "opencode-refactor-09", false),
+        ("team-qa", "local-upstream", "legacy-audit-session", true),
+    ];
+    let mut sessions_seeded = 0usize;
+    for (subject, upstream, ext_tok, revoke) in demo_sessions {
+        let opened = st
+            .proxy
+            .vault
+            .open_session(subject, upstream, ext_tok, 86_400, 604_800)
+            .await?;
+        if revoke {
+            let _ = st.proxy.store.revoke_session(opened.session_id).await;
+        }
+        sessions_seeded += 1;
+    }
+
+    // 3. Seed 32 multi-protocol request diagnostics spanning the last 40 minutes
+    type DemoProfile = (&'static str, RequestOutcome, CoverageStatus, u64, u64, u64, u64, u64);
+    let proto_profiles: &[DemoProfile] = &[
+        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Checked, 4, 18_420, 1_120, 42_300, 3_420),
+        ("openai_responses", RequestOutcome::Completed, CoverageStatus::Checked, 6, 24_100, 1_640, 51_800, 4_180),
+        ("openai_chat", RequestOutcome::Completed, CoverageStatus::Checked, 2, 6_840, 480, 18_900, 1_650),
+        ("gemini_native", RequestOutcome::Completed, CoverageStatus::Checked, 5, 19_200, 1_310, 47_200, 3_890),
+        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Partial, 3, 14_900, 960, 38_400, 3_110),
+        ("openai_chat", RequestOutcome::Completed, CoverageStatus::Bypass, 0, 2_100, 0, 4_200, 180),
+        ("openai_responses_ws", RequestOutcome::Completed, CoverageStatus::Checked, 7, 31_600, 2_210, 63_500, 5_120),
+        ("utility", RequestOutcome::Completed, CoverageStatus::Checked, 3, 4_300, 320, 8_400, 1_240),
+        ("openai_chat", RequestOutcome::RejectedBeforeDispatch, CoverageStatus::Unknown, 1, 3_200, 210, 6_100, 2_450),
+        ("anthropic_messages", RequestOutcome::Completed, CoverageStatus::Checked, 8, 41_200, 2_890, 74_900, 6_340),
+    ];
+    let mut requests_seeded = 0usize;
+    for i in 0..32usize {
+        let p = proto_profiles[i % proto_profiles.len()];
+        let jitter_lat = ((i as u64 * 1_733) % 14_500) + 1_200;
+        let jitter_det = ((i as u64 * 419) % 2_100) + 250;
+        let total_us = p.6 + jitter_lat;
+        let detect_us = (p.7 + jitter_det).min(total_us.saturating_sub(500));
+        let store_us = 480 + ((i as u64 * 173) % 920);
+        let redactions = p.3 + if p.3 > 0 { (i % 3) as u64 } else { 0 };
+        let scanned_bytes = p.4 + (i as u64 * 512);
+        let opf_tokens = p.5 + if p.5 > 0 { (i as u64 * 47) % 380 } else { 0 };
+        let forward_tokens = (opf_tokens * 65) / 100;
+
+        let stat = RequestStatRecord {
+            request_id: Uuid::new_v4(),
+            protocol: p.0.into(),
+            outcome: p.1,
+            coverage: CoverageReport {
+                status: Some(p.2),
+                scanned_text_bytes: scanned_bytes,
+                opaque_bytes: if p.2 == CoverageStatus::Partial { 2_048 } else { 0 },
+                media_bytes: 0,
+                external_reference_count: 0,
+                redaction_count: redactions,
+                coverage_reasons: Vec::new(),
+            },
+            opf_tokens,
+            forward_tokens,
+            total_latency_us: total_us,
+            detect_latency_us: detect_us,
+            store_latency_us: store_us,
+            created_at: now - chrono::Duration::seconds(((32 - i) as i64) * 75),
+        };
+        st.proxy.store.record_request_stat(stat).await?;
+        st.proxy.metrics.redactions_total.inc_by(redactions);
+        st.proxy.metrics.opf_tokens_total.inc_by(opf_tokens);
+        st.proxy.metrics.opf_forward_tokens_total.inc_by(forward_tokens);
+        if opf_tokens > forward_tokens {
+            st.proxy.metrics.opf_cache_hits_total.inc();
+        }
+        requests_seeded += 1;
+    }
+
+    // 4. Seed audit events
+    let demo_audits = [
+        ("key_selector_create", "team-platform", "ok", "{\"label\":\"Claude Code · 研发主干\"}"),
+        ("key_selector_create", "team-backend", "ok", "{\"label\":\"Codex CLI · 后端组\"}"),
+        ("config_publish", "rev-1", "ok", "{\"routes\":\"new-api-shared-root\"}"),
+        ("dictionary_update", "default", "ok", "{\"terms\":12}"),
+        ("session_revoke", "legacy-audit-session", "ok", "{\"reason\":\"expired-qa\"}"),
+        ("demo_seed", "preview", "ok", "{\"requests\":32}"),
+    ];
+    let mut audits_seeded = 0usize;
+    for (idx, (action, target, outcome, meta)) in demo_audits.iter().enumerate() {
+        st.proxy
+            .store
+            .record_audit(AuditEventRecord {
+                event_id: Uuid::new_v4(),
+                actor: actor.into(),
+                action: (*action).into(),
+                target_id: (*target).into(),
+                revision: Some(1),
+                outcome: (*outcome).into(),
+                metadata_json: (*meta).into(),
+                created_at: now - chrono::Duration::minutes(((demo_audits.len() - idx) as i64) * 7),
+            })
+            .await?;
+        audits_seeded += 1;
+    }
+
+    Ok(DemoSeedResp {
+        requests_seeded,
+        keys_seeded,
+        sessions_seeded,
+        audits_seeded,
+    })
 }
 
 async fn overview(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {
@@ -267,6 +492,66 @@ async fn overview(State(st): State<AdminState>, headers: HeaderMap, method: Meth
     let cfg = st.proxy.config.load();
     let opf_healthy = (!cfg.inference.enabled || st.proxy.pipeline.is_healthy().await)
         && st.proxy.opf_healthy_override.load(Ordering::Relaxed);
+
+    let max_active_streams = cfg.limits.max_active_response_streams.max(1);
+    let active_streams = max_active_streams.saturating_sub(st.proxy.active_streams.available_permits());
+    let uptime_secs = (chrono::Utc::now() - st.proxy.started_at).num_seconds().max(0) as u64;
+    let runtime_mode = match cfg.mode {
+        RuntimeMode::Local => "local",
+        RuntimeMode::Serve => "serve",
+    }
+    .to_string();
+    let store_kind = match cfg.store.kind {
+        StoreKind::Sqlite => "sqlite",
+        StoreKind::Postgres => "postgres",
+    }
+    .to_string();
+
+    let active_sessions = st
+        .proxy
+        .store
+        .list_sessions(200, 0)
+        .await
+        .map(|list| list.into_iter().filter(|s| !s.revoked).count())
+        .unwrap_or(0);
+    let active_key_selectors = st
+        .proxy
+        .store
+        .list_key_selectors()
+        .await
+        .map(|list| list.into_iter().filter(|k| k.enabled).count())
+        .unwrap_or(0);
+
+    let recent = st.proxy.store.recent_request_diags(200).await.unwrap_or_default();
+    let mut proto_map: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut coverage_breakdown = CoverageBreakdownDto::default();
+    for r in &recent {
+        let entry = proto_map.entry(r.protocol.clone()).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += r.total_latency_us;
+        entry.2 += r.coverage.redaction_count;
+        if r.outcome == RequestOutcome::RejectedBeforeDispatch {
+            coverage_breakdown.blocked += 1;
+        } else {
+            match r.coverage.status {
+                Some(CoverageStatus::Checked) => coverage_breakdown.checked += 1,
+                Some(CoverageStatus::Partial) => coverage_breakdown.partial += 1,
+                Some(CoverageStatus::Bypass) => coverage_breakdown.bypass += 1,
+                Some(CoverageStatus::Unknown) | None => coverage_breakdown.blocked += 1,
+            }
+        }
+    }
+    let mut protocol_breakdown: Vec<ProtocolBreakdownDto> = proto_map
+        .into_iter()
+        .map(|(protocol, (count, lat_sum, redactions))| ProtocolBreakdownDto {
+            protocol,
+            count,
+            avg_latency_us: lat_sum.checked_div(count).unwrap_or(0),
+            redactions,
+        })
+        .collect();
+    protocol_breakdown.sort_by_key(|b| std::cmp::Reverse(b.count));
+
     Json(AdminOverviewDto {
         total_requests: stats.total_requests,
         protected_requests: stats.protected_requests,
@@ -285,6 +570,21 @@ async fn overview(State(st): State<AdminState>, headers: HeaderMap, method: Meth
         config_revision: st.proxy.config_revision.load(Ordering::Relaxed),
         opf_enabled: cfg.inference.enabled,
         opf_healthy,
+        uptime_secs,
+        runtime_mode,
+        store_kind,
+        active_streams,
+        max_active_streams,
+        in_flight_requests: st.proxy.in_flight_requests.load(Ordering::Relaxed),
+        active_sessions,
+        active_key_selectors,
+        routes_count: cfg.routes.len(),
+        worker_respawns: st.proxy.pipeline.respawn_count(),
+        opf_cache_hits: st.proxy.metrics.opf_cache_hits_total.get(),
+        opf_forward_tokens: st.proxy.metrics.opf_forward_tokens_total.get(),
+        server_time: chrono::Utc::now().to_rfc3339(),
+        protocol_breakdown,
+        coverage_breakdown,
     })
     .into_response()
 }
