@@ -19,8 +19,19 @@
   <script type="module">
     import init from '/assets/maskd-admin-ui.js';
     init().catch(err => {
-      document.getElementById('main').innerHTML =
-        `<div style="padding:32px;font-family:system-ui"><h2>maskd Admin UI</h2><p>Embedded WASM bundle is not built yet. Run <code>./scripts/build-ui.sh</code> before rebuilding <code>maskd</code>.</p><pre>${err}</pre></div>`;
+      const root = document.getElementById('main');
+      root.textContent = '';
+      const box = document.createElement('div');
+      box.style.cssText = 'padding:32px;font-family:system-ui,sans-serif;max-width:640px;margin:40px auto';
+      const h2 = document.createElement('h2');
+      h2.textContent = 'maskd Admin UI';
+      const p = document.createElement('p');
+      p.textContent = 'Embedded WASM bundle failed to load. Run ./scripts/build-ui.sh before rebuilding maskd.';
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'white-space:pre-wrap;padding:12px;border-radius:8px;background:rgba(127,127,127,0.12)';
+      pre.textContent = String(err);
+      box.append(h2, p, pre);
+      root.appendChild(box);
     });
   </script>
 </body>

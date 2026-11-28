@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-28
+
+### Added
+- **New API–Style Shared-Prefix Coexisting Routing**: Multiple protocol endpoints (`anthropic_messages`, `openai_chat`, `openai_responses`, `gemini_native`) can now coexist on the same root prefix `/` (or any custom prefix) while dispatching independently to per-protocol upstreams and policies.
+- **Material Design 3 (MD3) Admin Console & Visual Policy Editor**:
+  - Rebuilt embedded Dioxus 0.7 WASM Admin UI strictly following Material Design 3 (light/dark tonal color system with native `color-scheme` support, SVG telemetry charts, live status strip, and configurable 2s/5s/manual polling).
+  - Added a user-friendly Visual Policy & Route Editor with live bidirectional YAML sync, 5 detection engine switches, 17-category per-entity action dropdown matrix, removable allowlist/dictionary chips, New API coexisting routes table, unsaved-change indicator, pre-validation, and atomic hot-publish.
+  - Added production hardening across all console tabs: cancelable polling tasks (zero background timer leaks), offline reconnect card, auto-dismissing snackbars, confirmation dialogs for all destructive actions (key deletion, session revocation, policy deletion, config publish, maintenance purge), live `GET /admin/v1/dictionary` synchronization, search/status filtering, and XSS-safe WASM fallback rendering.
+- **Cross-Platform Native Desktop App & OS Installers**:
+  - Shipped native Dioxus 0.7 Desktop applications and platform installers for Windows (`.msi` / `.exe`), macOS (`.dmg`), and Linux (`.deb` / `.AppImage`).
+  - Added safe passwordless local direct access for the native Desktop app connecting to loopback `maskd local` (enforcing `RuntimeMode::Local`, loopback peer/host verification, and rejecting browser headers `Origin` / `Sec-Fetch-*` / `Cookie`), while preserving strict Argon2id + HttpOnly Cookie + Bearer + CSRF auth for Web browsers and `serve` mode.
+- **Full Key Deletion (`DELETE /admin/v1/key-selectors/{id}` & CLI)**:
+  - Added `delete_key_selector` across SQLite and PostgreSQL with immediate in-memory `selector_cache` eviction, audit logging, UI deletion button, and `maskd admin delete-key --id <UUID>`.
+- **Full Cross-Platform Release Support & Bilingual Documentation**:
+  - Added native Windows `x86_64`, macOS `aarch64`, Linux `x86_64`, and Linux `aarch64` builds in CI and Release workflows.
+  - Added complete bilingual documentation ([README.md](README.md) & [README.zh-CN.md](README.zh-CN.md)).
+
+### Changed
+- Streamlined the Key management view and Admin API DTOs by removing internal `key_id` (key version) and `daily_token_quota` columns/fields from the console while preserving underlying KEK rotation and engine quota compatibility.
+- Removed demo data seeding endpoints/buttons from production builds so telemetry dashboards operate strictly on live proxy data.
+
 ## [0.2.1] - 2026-11-27
 
 ### Changed

@@ -64,7 +64,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/admin/v1/config/validate", post(validate_config))
         .route("/admin/v1/config/publish", post(publish_config))
         .route("/admin/v1/config/revisions", get(list_revisions))
-        .route("/admin/v1/dictionary", post(update_dictionary))
+        .route("/admin/v1/dictionary", get(get_dictionary).post(update_dictionary))
         .route("/admin/v1/sessions", get(list_sessions))
         .route("/admin/v1/sessions/{id}", delete(revoke_session))
         .route("/admin/v1/workers", get(workers_status))
@@ -716,6 +716,24 @@ async fn list_revisions(State(st): State<AdminState>, headers: HeaderMap, method
             .collect::<Vec<_>>(),
     )
     .into_response()
+}
+
+async fn get_dictionary(State(st): State<AdminState>, headers: HeaderMap, method: Method) -> Response {
+    if let Err(r) = require_auth(&st, &headers, &method, "viewer").await {
+        return r;
+    }
+    let terms = st
+        .proxy
+        .pipeline
+        .dict()
+        .entries()
+        .into_iter()
+        .map(|e| DictionaryTermDto {
+            term: e.term,
+            category: e.category,
+        })
+        .collect();
+    Json(DictionaryUpdateReq { terms }).into_response()
 }
 
 async fn update_dictionary(

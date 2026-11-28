@@ -1,7 +1,7 @@
 //! User-friendly Material Design 3 Visual Policy & Route Editor with live bidirectional YAML sync.
 
 use crate::api::{self, ApiError, AuthContext};
-use crate::short_rfc3339_time;
+use crate::{format_short_datetime, ConfirmDialog};
 use dioxus::prelude::*;
 use maskd_admin_types::*;
 use maskd_core::{
@@ -102,6 +102,7 @@ pub fn PoliciesPage(
 ) -> Element {
     let mut mode = use_signal(|| EditorMode::Visual);
     let mut yaml_text = use_signal(String::new);
+    let mut baseline_yaml = use_signal(String::new);
     let mut parsed_cfg = use_signal(|| Option::<MaskdConfig>::None);
     let mut parse_err = use_signal(|| Option::<String>::None);
     let mut selected_policy = use_signal(|| "default".to_string());
@@ -111,6 +112,10 @@ pub fn PoliciesPage(
     let mut current_rev = use_signal(|| Option::<i64>::None);
     let mut history = use_signal(Vec::<ConfigRevisionDto>::new);
     let mut reload_tick = use_signal(|| 0u64);
+    let mut validating = use_signal(|| false);
+    let mut publishing = use_signal(|| false);
+    let mut pending_delete_policy = use_signal(|| Option::<String>::None);
+    let mut show_publish_confirm = use_signal(|| false);
 
     let mut apply_yaml = move |raw: String| {
         yaml_text.set(raw.clone());
@@ -155,6 +160,7 @@ pub fn PoliciesPage(
                 Ok(list) => {
                     if let Some(first) = list.first() {
                         current_rev.set(Some(first.revision));
+                        baseline_yaml.set(first.yaml_body.clone());
                         apply_yaml(first.yaml_body.clone());
                     }
                     history.set(list);
@@ -167,6 +173,10 @@ pub fn PoliciesPage(
 
     let auth_val = auth.clone();
     let validate = move |_| {
+        if validating() || publishing() {
+            return;
+        }
+        validating.set(true);
         let req = PolicyPublishReq {
             expected_revision: current_rev(),
             yaml_body: yaml_text(),
@@ -178,11 +188,16 @@ pub fn PoliciesPage(
                 Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
                 Err(e) => on_msg.call(format!("校验失败: {e}")),
             }
+            validating.set(false);
         });
     };
 
     let auth_pub = auth.clone();
-    let publish = move |_| {
+    let do_publish = move |_| {
+        if publishing() {
+            return;
+        }
+        publishing.set(true);
         let req = PolicyPublishReq {
             expected_revision: current_rev(),
             yaml_body: yaml_text(),
@@ -198,21 +213,36 @@ pub fn PoliciesPage(
             .await
             {
                 Ok(rev) => {
+                    show_publish_confirm.set(false);
                     on_msg.call(format!("策略 v{} 已原子发布并热切换生效", rev.revision));
                     reload_tick.set(reload_tick() + 1);
                 }
-                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                Err(e) => on_msg.call(format!("发布失败: {e}")),
+                Err(ApiError::Unauthorized) => {
+                    show_publish_confirm.set(false);
+                    on_unauth.call("会话已过期，请重新登录".into());
+                }
+                Err(e) => {
+                    show_publish_confirm.set(false);
+                    on_msg.call(format!("发布失败: {e}"));
+                }
             }
+            publishing.set(false);
         });
     };
+
+    let is_dirty = !baseline_yaml().is_empty() && yaml_text() != baseline_yaml();
 
     rsx! {
         // Top Action Bar with Visual / YAML Mode Switch
         div { class: "md3-card-elevated",
             div { class: "md3-row-between",
                 div {
-                    h3 { class: "md3-title-medium", "策略编排与原子发布（当前 Revision: v{current_rev().unwrap_or(0)}）" }
+                    div { class: "md3-row",
+                        h3 { class: "md3-title-medium", "策略编排与原子发布（当前 Revision: v{current_rev().unwrap_or(0)}）" }
+                        if is_dirty {
+                            span { class: "md3-chip md3-chip-unsaved", "有未发布变更" }
+                        }
+                    }
                     div { class: "md3-body-small", "可视化表单与 YAML 源码实时双向同步，修改后点击「原子发布」无停机热生效" }
                 }
                 div { class: "md3-row",
@@ -231,8 +261,29 @@ pub fn PoliciesPage(
                             "YAML 源码"
                         }
                     }
-                    button { class: "md3-btn md3-btn-outlined", onclick: validate, "预校验" }
-                    button { class: "md3-btn md3-btn-filled", onclick: publish, "原子发布" }
+                    if is_dirty {
+                        button {
+                            class: "md3-btn md3-btn-text md3-btn-sm",
+                            disabled: validating() || publishing(),
+                            onclick: move |_| {
+                                apply_yaml(baseline_yaml());
+                                on_msg.call("已放弃未发布的本地修改".into());
+                            },
+                            "重置修改"
+                        }
+                    }
+                    button {
+                        class: "md3-btn md3-btn-outlined",
+                        disabled: validating() || publishing() || parse_err().is_some(),
+                        onclick: validate,
+                        if validating() { "校验中..." } else { "预校验" }
+                    }
+                    button {
+                        class: "md3-btn md3-btn-filled",
+                        disabled: validating() || publishing() || parse_err().is_some(),
+                        onclick: move |_| show_publish_confirm.set(true),
+                        if publishing() { "发布中..." } else { "原子发布" }
+                    }
                 }
             }
             if let Some(err) = parse_err() {
@@ -285,12 +336,19 @@ pub fn PoliciesPage(
                                             class: "md3-btn md3-btn-danger md3-btn-sm",
                                             onclick: {
                                                 let del_name = active_pol_name.clone();
+                                                let routes_snapshot = cfg.routes.clone();
                                                 move |_| {
-                                                    let n = del_name.clone();
-                                                    update_cfg(&mut |c| {
-                                                        c.policies.remove(&n);
-                                                    });
-                                                    selected_policy.set("default".to_string());
+                                                    if let Some(used_by) = routes_snapshot
+                                                        .iter()
+                                                        .find(|r| r.policy == del_name)
+                                                    {
+                                                        on_msg.call(format!(
+                                                            "策略「{del_name}」正被路由「{}」引用，请先修改该路由绑定的策略",
+                                                            used_by.name
+                                                        ));
+                                                        return;
+                                                    }
+                                                    pending_delete_policy.set(Some(del_name.clone()));
                                                 }
                                             },
                                             "删除当前策略"
@@ -850,25 +908,73 @@ pub fn PoliciesPage(
             h3 { class: "md3-title-medium", style: "margin-bottom:12px", "历史配置修订" }
             div { class: "md3-table-wrap",
                 table { class: "md3-table",
-                    thead { tr { th { "版本" } th { "发布者" } th { "SHA256" } th { "发布时间" } th { "操作" } } }
+                    thead { tr { th { "版本" } th { "发布者" } th { "SHA256" } th { "发布时间 (UTC)" } th { "操作" } } }
                     tbody {
-                        for rev in history() {
+                        if history().is_empty() {
                             tr {
-                                td { class: "md3-mono", "v{rev.revision}" }
-                                td { "{rev.published_by}" }
-                                td { class: "md3-mono", "{&rev.sha256_hex[..16]}..." }
-                                td { class: "md3-mono", "{short_rfc3339_time(&rev.created_at)}" }
-                                td {
-                                    button {
-                                        class: "md3-btn md3-btn-tonal md3-btn-sm",
-                                        onclick: move |_| apply_yaml(rev.yaml_body.clone()),
-                                        "载入编辑区"
+                                td { colspan: "5", class: "md3-empty-cell", "暂无历史配置修订记录" }
+                            }
+                        }
+                        for rev in history() {
+                            {
+                                let short_sha: String = rev.sha256_hex.chars().take(16).collect();
+                                rsx! {
+                                    tr {
+                                        td { class: "md3-mono", "v{rev.revision}" }
+                                        td { "{rev.published_by}" }
+                                        td { class: "md3-mono", "{short_sha}..." }
+                                        td { class: "md3-mono", "{format_short_datetime(&rev.created_at)}" }
+                                        td {
+                                            button {
+                                                class: "md3-btn md3-btn-tonal md3-btn-sm",
+                                                onclick: move |_| {
+                                                    apply_yaml(rev.yaml_body.clone());
+                                                    on_msg.call(format!("已将 v{} 载入编辑区（尚未发布）", rev.revision));
+                                                },
+                                                "载入编辑区"
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if let Some(del_name) = pending_delete_policy() {
+            ConfirmDialog {
+                title: "确认删除自定义策略".to_string(),
+                message: format!("确定要从编辑区移除策略「{del_name}」吗？需点击「原子发布」后才会正式生效。"),
+                confirm_label: "确认移除".to_string(),
+                danger: true,
+                busy: false,
+                on_cancel: move |_| pending_delete_policy.set(None),
+                on_confirm: move |_| {
+                    let n = del_name.clone();
+                    update_cfg(&mut |c| {
+                        c.policies.remove(&n);
+                    });
+                    selected_policy.set("default".to_string());
+                    pending_delete_policy.set(None);
+                    on_msg.call(format!("已移除策略「{n}」，请点击「原子发布」保存生效"));
+                },
+            }
+        }
+
+        if show_publish_confirm() {
+            ConfirmDialog {
+                title: "确认原子发布配置".to_string(),
+                message: format!(
+                    "将基于当前 Revision v{} 原子发布新策略与路由配置，并无停机热切换至线上代理引擎。是否继续？",
+                    current_rev().unwrap_or(0)
+                ),
+                confirm_label: "确认发布".to_string(),
+                danger: false,
+                busy: publishing(),
+                on_cancel: move |_| show_publish_confirm.set(false),
+                on_confirm: do_publish,
             }
         }
     }

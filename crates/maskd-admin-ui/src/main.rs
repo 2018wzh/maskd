@@ -6,6 +6,7 @@ mod api;
 mod policies;
 
 use api::{AuthContext, ApiError};
+use dioxus::core::Task;
 use dioxus::prelude::*;
 use maskd_admin_types::*;
 use maskd_core::{CoverageStatus, EntityCategory, RequestOutcome};
@@ -151,6 +152,19 @@ pub(crate) fn short_rfc3339_time(ts: &str) -> String {
     ts.to_string()
 }
 
+pub(crate) fn format_short_datetime(ts: &str) -> String {
+    if let Some((date_part, time_part)) = ts.split_once('T') {
+        let short_date = date_part.get(5..).unwrap_or(date_part);
+        let clean_time = time_part
+            .split('.')
+            .next()
+            .unwrap_or(time_part)
+            .trim_end_matches('Z');
+        return format!("{short_date} {clean_time}");
+    }
+    ts.to_string()
+}
+
 #[component]
 fn Icon(path: &'static str, #[props(default = 20)] size: u32) -> Element {
     rsx! {
@@ -201,6 +215,25 @@ fn App() -> Element {
     let mut snackbar = use_signal(|| Option::<String>::None);
     let mut show_password_dialog = use_signal(|| false);
     let mut show_server_dialog = use_signal(|| false);
+    let mut snackbar_task = use_signal(|| Option::<Task>::None);
+
+    let mut notify = move |msg: String| {
+        if let Some(prev) = snackbar_task.take() {
+            prev.cancel();
+        }
+        snackbar.set(Some(msg));
+        let t = spawn(async move {
+            api::sleep_ms(4500).await;
+            snackbar.set(None);
+        });
+        snackbar_task.set(Some(t));
+    };
+
+    use_drop(move || {
+        if let Some(prev) = snackbar_task.take() {
+            prev.cancel();
+        }
+    });
 
     // Sync initial theme attribute
     use_effect(move || {
@@ -248,7 +281,7 @@ fn App() -> Element {
         session.set(None);
         show_password_dialog.set(false);
         show_server_dialog.set(false);
-        snackbar.set(Some(reason));
+        notify(reason);
     };
 
     let theme_attr = if dark_mode() { "dark" } else { "light" };
@@ -283,16 +316,16 @@ fn App() -> Element {
                         }
                         session.set(Some(auth_sess));
                         conn_state.set(ConnectionState::Live);
-                        snackbar.set(Some("认证成功，已进入安全治理控制台".into()));
+                        notify("认证成功，已进入安全治理控制台".into());
                     },
                     on_desktop_local: move |_| {
                         let local_url = api::default_base_url();
                         server_url.set(local_url.clone());
                         session.set(Some(make_direct_desktop_session(local_url)));
                         conn_state.set(ConnectionState::Live);
-                        snackbar.set(Some("已切换回本地桌面端免认证直连".into()));
+                        notify("已切换回本地桌面端免认证直连".into());
                     },
-                    on_msg: move |m| snackbar.set(Some(m)),
+                    on_msg: notify,
                 }
                 if let Some(msg) = snackbar() {
                     Snackbar { message: msg, on_close: move |_| snackbar.set(None) }
@@ -393,6 +426,7 @@ fn App() -> Element {
                             button {
                                 class: "md3-icon-btn",
                                 title: "修改认证密码",
+                                aria_label: "修改认证密码",
                                 onclick: move |_| show_password_dialog.set(true),
                                 Icon { path: ICON_KEY, size: 20 }
                             }
@@ -400,6 +434,7 @@ fn App() -> Element {
                         button {
                             class: "md3-icon-btn",
                             title: if dark_mode() { "切换浅色主题" } else { "切换深色主题" },
+                            aria_label: if dark_mode() { "切换浅色主题" } else { "切换深色主题" },
                             onclick: toggle_theme,
                             Icon { path: if dark_mode() { ICON_SUN } else { ICON_MOON }, size: 20 }
                         }
@@ -414,7 +449,7 @@ fn App() -> Element {
                                             let _ = api::post_empty(&ctx2, "/admin/v1/logout", true).await;
                                             api::remove_storage(STORAGE_TOKEN_KEY);
                                             session.set(None);
-                                            snackbar.set(Some("已安全退出控制台".into()));
+                                            notify("已安全退出控制台".into());
                                         });
                                     }
                                 },
@@ -450,28 +485,28 @@ fn App() -> Element {
                             KeysPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
+                                on_msg: notify,
                             }
                         },
                         NavTab::Policies => rsx! {
                             policies::PoliciesPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
+                                on_msg: notify,
                             }
                         },
                         NavTab::Dicts => rsx! {
                             DictsPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
+                                on_msg: notify,
                             }
                         },
                         NavTab::Sessions => rsx! {
                             SessionsPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
+                                on_msg: notify,
                             }
                         },
                         NavTab::Workers => rsx! {
@@ -479,13 +514,14 @@ fn App() -> Element {
                                 auth: auth_ctx.clone(),
                                 refresh_mode: refresh_mode(),
                                 on_unauth: handle_unauthorized,
+                                on_msg: notify,
                             }
                         },
                         NavTab::SandboxAudit => rsx! {
                             SandboxAuditPage {
                                 auth: auth_ctx.clone(),
                                 on_unauth: handle_unauthorized,
-                                on_msg: move |m| snackbar.set(Some(m)),
+                                on_msg: notify,
                             }
                         },
                     }
@@ -498,7 +534,7 @@ fn App() -> Element {
                     username: me.username.clone(),
                     on_close: move |_| show_password_dialog.set(false),
                     on_unauth: handle_unauthorized,
-                    on_msg: move |m| snackbar.set(Some(m)),
+                    on_msg: notify,
                 }
             }
 
@@ -513,7 +549,7 @@ fn App() -> Element {
                             api::save_storage(STORAGE_SERVER_KEY, &clean);
                             session.set(Some(make_direct_desktop_session(clean.clone())));
                             conn_state.set(ConnectionState::Live);
-                            snackbar.set(Some(format!("已切换管理端地址至 {clean}")));
+                            notify(format!("已切换管理端地址至 {clean}"));
                         }
                         show_server_dialog.set(false);
                     },
@@ -522,6 +558,47 @@ fn App() -> Element {
 
             if let Some(msg) = snackbar() {
                 Snackbar { message: msg, on_close: move |_| snackbar.set(None) }
+            }
+        }
+    }
+}
+
+#[component]
+pub(crate) fn ConfirmDialog(
+    title: String,
+    message: String,
+    confirm_label: String,
+    danger: bool,
+    busy: bool,
+    on_cancel: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    let confirm_cls = if danger {
+        "md3-btn md3-btn-danger"
+    } else {
+        "md3-btn md3-btn-filled"
+    };
+    rsx! {
+        div { class: "md3-scrim", role: "dialog", aria_modal: "true",
+            div { class: "md3-dialog",
+                h3 { class: "md3-title-large", "{title}" }
+                div { class: "md3-body-medium", "{message}" }
+                div { class: "md3-row", style: "justify-content:flex-end;margin-top:4px",
+                    button {
+                        r#type: "button",
+                        class: "md3-btn md3-btn-text",
+                        disabled: busy,
+                        onclick: move |_| on_cancel.call(()),
+                        "取消"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "{confirm_cls}",
+                        disabled: busy,
+                        onclick: move |_| on_confirm.call(()),
+                        if busy { "执行中..." } else { "{confirm_label}" }
+                    }
+                }
             }
         }
     }
@@ -593,8 +670,9 @@ fn RailButton(
     onclick: EventHandler<MouseEvent>,
 ) -> Element {
     let cls = if active { "md3-nav-item active" } else { "md3-nav-item" };
+    let aria_cur = if active { "page" } else { "false" };
     rsx! {
-        button { class: "{cls}", onclick: move |e| onclick.call(e),
+        button { class: "{cls}", aria_current: "{aria_cur}", onclick: move |e| onclick.call(e),
             div { class: "md3-nav-pill",
                 Icon { path: icon, size: 22 }
             }
@@ -955,26 +1033,33 @@ fn OverviewPage(
 ) -> Element {
     let mut overview = use_signal(|| Option::<AdminOverviewDto>::None);
     let mut diags = use_signal(Vec::<RequestDiagDto>::new);
+    let mut load_err = use_signal(|| Option::<String>::None);
     let mut manual_tick = use_signal(|| 0u64);
+    let mut poll_task = use_signal(|| Option::<Task>::None);
 
     let auth_poll = auth.clone();
     use_effect(move || {
         let _tick = manual_tick();
         let mode = refresh_mode;
         let ctx = auth_poll.clone();
-        spawn(async move {
+        if let Some(prev) = poll_task.take() {
+            prev.cancel();
+        }
+        let task = spawn(async move {
             loop {
                 match api::get_json::<AdminOverviewDto>(&ctx, "/admin/v1/overview").await {
                     Ok(ov) => {
                         let ts = short_rfc3339_time(&ov.server_time);
                         overview.set(Some(ov));
+                        load_err.set(None);
                         on_sync.call((true, ts));
                     }
                     Err(ApiError::Unauthorized) => {
                         on_unauth.call("会话已过期，请重新登录".into());
                         break;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        load_err.set(Some(e.to_string()));
                         on_sync.call((false, "--:--:--".into()));
                     }
                 }
@@ -989,14 +1074,40 @@ fn OverviewPage(
                 api::sleep_ms(ms).await;
             }
         });
+        poll_task.set(Some(task));
+    });
+
+    use_drop(move || {
+        if let Some(prev) = poll_task.take() {
+            prev.cancel();
+        }
     });
 
     let Some(ov) = overview() else {
+        let target_hint = if auth.base_url.is_empty() {
+            "当前服务".to_string()
+        } else {
+            auth.base_url.clone()
+        };
         return rsx! {
-            div { class: "md3-card-elevated",
-                div { class: "md3-title-medium", "正在拉取实时遥测快照..." }
-                div { class: "md3-progress-track", style: "margin-top:12px",
-                    div { class: "md3-progress-bar", style: "width:48%" }
+            div { class: "md3-card-elevated md3-col", style: "gap:12px",
+                if let Some(err) = load_err() {
+                    div { class: "md3-title-medium", "无法连接管理端服务（{target_hint}）" }
+                    div { class: "md3-alert-error", "{err}" }
+                    div { class: "md3-body-small", "请确认 maskd 服务已启动运行；开启自动刷新时客户端将持续自动重连。" }
+                    div { class: "md3-row",
+                        button {
+                            class: "md3-btn md3-btn-filled md3-btn-sm",
+                            onclick: move |_| manual_tick.set(manual_tick() + 1),
+                            Icon { path: ICON_REFRESH, size: 16 }
+                            "立即重试"
+                        }
+                    }
+                } else {
+                    div { class: "md3-title-medium", "正在拉取实时遥测快照..." }
+                    div { class: "md3-progress-track", style: "margin-top:4px",
+                        div { class: "md3-progress-bar", style: "width:48%" }
+                    }
                 }
             }
         };
@@ -1272,6 +1383,13 @@ fn OverviewPage(
                         }
                     }
                     tbody {
+                        if diags().is_empty() {
+                            tr {
+                                td { colspan: "7", class: "md3-empty-cell",
+                                    "暂无代理请求记录。通过 maskd 发送 LLM 请求后将实时展示延迟与脱敏覆盖指标。"
+                                }
+                            }
+                        }
                         for d in diags().into_iter().take(12) {
                             tr {
                                 td { class: "md3-mono", "{short_rfc3339_time(&d.created_at)}" }
@@ -1364,6 +1482,10 @@ fn KeysPage(
     let mut subject = use_signal(|| "team-default".to_string());
     let mut label = use_signal(String::new);
     let mut policy = use_signal(|| "default".to_string());
+    let mut query = use_signal(String::new);
+    let mut adding = use_signal(|| false);
+    let mut busy_id = use_signal(|| Option::<uuid::Uuid>::None);
+    let mut pending_delete = use_signal(|| Option::<(uuid::Uuid, String)>::None);
     let mut reload_tick = use_signal(|| 0u64);
 
     let auth_load = auth.clone();
@@ -1382,15 +1504,19 @@ fn KeysPage(
     let auth_add = auth.clone();
     let add_key = move |ev: FormEvent| {
         ev.prevent_default();
+        if adding() {
+            return;
+        }
         if raw_key().trim().is_empty() {
             on_msg.call("请输入 api-key".into());
             return;
         }
+        adding.set(true);
         let req = CreateKeySelectorReq {
             raw_api_key: raw_key(),
-            subject_id: subject(),
-            label: label(),
-            policy_name: policy(),
+            subject_id: subject().trim().to_string(),
+            label: label().trim().to_string(),
+            policy_name: policy().trim().to_string(),
         };
         let ctx = auth_add.clone();
         spawn(async move {
@@ -1404,8 +1530,20 @@ fn KeysPage(
                 Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
                 Err(e) => on_msg.call(format!("添加失败: {e}")),
             }
+            adding.set(false);
         });
     };
+
+    let q_lower = query().trim().to_lowercase();
+    let filtered: Vec<KeySelectorDto> = keys()
+        .into_iter()
+        .filter(|k| {
+            q_lower.is_empty()
+                || k.label.to_lowercase().contains(&q_lower)
+                || k.subject_id.to_lowercase().contains(&q_lower)
+                || k.policy_name.to_lowercase().contains(&q_lower)
+        })
+        .collect();
 
     rsx! {
         form { class: "md3-card-elevated md3-col", style: "gap:16px", onsubmit: add_key,
@@ -1452,7 +1590,12 @@ fn KeysPage(
                             value: "{policy}",
                             oninput: move |e| policy.set(e.value()),
                         }
-                        button { r#type: "submit", class: "md3-btn md3-btn-filled", "添加" }
+                        button {
+                            r#type: "submit",
+                            class: "md3-btn md3-btn-filled",
+                            disabled: adding(),
+                            if adding() { "添加中..." } else { "添加" }
+                        }
                     }
                 }
             }
@@ -1460,66 +1603,84 @@ fn KeysPage(
         div { class: "md3-card-elevated",
             div { class: "md3-row-between", style: "margin-bottom:12px",
                 h3 { class: "md3-title-medium", "已录入 Key 列表（共 {keys().len()} 项）" }
-                button { class: "md3-btn md3-btn-tonal md3-btn-sm", onclick: move |_| reload_tick.set(reload_tick() + 1), "刷新" }
+                div { class: "md3-row",
+                    input {
+                        class: "md3-input",
+                        style: "width:220px;min-height:34px;padding:6px 12px;font-size:13px",
+                        placeholder: "筛选标签 / 主体 / 策略...",
+                        value: "{query}",
+                        oninput: move |e| query.set(e.value()),
+                    }
+                    button { class: "md3-btn md3-btn-tonal md3-btn-sm", onclick: move |_| reload_tick.set(reload_tick() + 1), "刷新" }
+                }
             }
             div { class: "md3-table-wrap",
                 table { class: "md3-table",
                     thead { tr { th { "标签" } th { "主体 ID" } th { "策略" } th { "状态" } th { "操作" } } }
                     tbody {
-                        for k in keys() {
+                        if filtered.is_empty() {
                             tr {
-                                td { "{k.label}" }
-                                td { class: "md3-mono", "{k.subject_id}" }
-                                td { span { class: "md3-chip md3-chip-secondary", "{k.policy_name}" } }
-                                td {
-                                    if k.enabled {
-                                        span { class: "md3-chip md3-chip-ok", "已启用" }
+                                td { colspan: "5", class: "md3-empty-cell",
+                                    if keys().is_empty() {
+                                        "尚未录入受保护的 api-key。在上方表单录入后，仅保存单向 HMAC 指纹。"
                                     } else {
-                                        span { class: "md3-chip md3-chip-warn", "已停用" }
+                                        "未找到匹配当前筛选条件的 api-key 记录。"
                                     }
                                 }
-                                td {
-                                    div { class: "md3-row",
-                                        button {
-                                            class: "md3-btn md3-btn-tonal md3-btn-sm",
-                                            onclick: {
-                                                let ctx = auth.clone();
-                                                let id = k.id;
-                                                let next = !k.enabled;
-                                                move |_| {
-                                                    let ctx2 = ctx.clone();
-                                                    spawn(async move {
-                                                        let body = ToggleKeySelectorReq { enabled: next };
-                                                        match api::patch_json_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}"), &body).await {
-                                                            Ok(_) => reload_tick.set(reload_tick() + 1),
-                                                            Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                                                            Err(e) => on_msg.call(e.to_string()),
-                                                        }
-                                                    });
-                                                }
-                                            },
-                                            if k.enabled { "停用" } else { "启用" }
+                            }
+                        }
+                        for k in filtered {
+                            {
+                                let is_busy = busy_id() == Some(k.id);
+                                let display_name = if k.label.trim().is_empty() {
+                                    k.subject_id.clone()
+                                } else {
+                                    k.label.clone()
+                                };
+                                rsx! {
+                                    tr {
+                                        td { "{k.label}" }
+                                        td { class: "md3-mono", "{k.subject_id}" }
+                                        td { span { class: "md3-chip md3-chip-secondary", "{k.policy_name}" } }
+                                        td {
+                                            if k.enabled {
+                                                span { class: "md3-chip md3-chip-ok", "已启用" }
+                                            } else {
+                                                span { class: "md3-chip md3-chip-warn", "已停用" }
+                                            }
                                         }
-                                        button {
-                                            class: "md3-btn md3-btn-danger md3-btn-sm",
-                                            onclick: {
-                                                let ctx = auth.clone();
-                                                let id = k.id;
-                                                move |_| {
-                                                    let ctx2 = ctx.clone();
-                                                    spawn(async move {
-                                                        match api::delete_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}")).await {
-                                                            Ok(_) => {
-                                                                on_msg.call("已删除 api-key 选择器".into());
-                                                                reload_tick.set(reload_tick() + 1);
-                                                            }
-                                                            Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                                                            Err(e) => on_msg.call(format!("删除失败: {e}")),
+                                        td {
+                                            div { class: "md3-row",
+                                                button {
+                                                    class: "md3-btn md3-btn-tonal md3-btn-sm",
+                                                    disabled: is_busy,
+                                                    onclick: {
+                                                        let ctx = auth.clone();
+                                                        let id = k.id;
+                                                        let next = !k.enabled;
+                                                        move |_| {
+                                                            busy_id.set(Some(id));
+                                                            let ctx2 = ctx.clone();
+                                                            spawn(async move {
+                                                                let body = ToggleKeySelectorReq { enabled: next };
+                                                                match api::patch_json_empty(&ctx2, &format!("/admin/v1/key-selectors/{id}"), &body).await {
+                                                                    Ok(_) => reload_tick.set(reload_tick() + 1),
+                                                                    Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
+                                                                    Err(e) => on_msg.call(e.to_string()),
+                                                                }
+                                                                busy_id.set(None);
+                                                            });
                                                         }
-                                                    });
+                                                    },
+                                                    if k.enabled { "停用" } else { "启用" }
                                                 }
-                                            },
-                                            "删除"
+                                                button {
+                                                    class: "md3-btn md3-btn-danger md3-btn-sm",
+                                                    disabled: is_busy,
+                                                    onclick: move |_| pending_delete.set(Some((k.id, display_name.clone()))),
+                                                    "删除"
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1527,6 +1688,42 @@ fn KeysPage(
                         }
                     }
                 }
+            }
+        }
+
+        if let Some((del_id, del_name)) = pending_delete() {
+            ConfirmDialog {
+                title: "确认删除 api-key 选择器".to_string(),
+                message: format!("确定要永久删除「{del_name}」吗？删除后将立即从内存缓存移除，不可撤销。"),
+                confirm_label: "确认删除".to_string(),
+                danger: true,
+                busy: busy_id() == Some(del_id),
+                on_cancel: move |_| pending_delete.set(None),
+                on_confirm: {
+                    let ctx = auth.clone();
+                    move |_| {
+                        busy_id.set(Some(del_id));
+                        let ctx2 = ctx.clone();
+                        spawn(async move {
+                            match api::delete_empty(&ctx2, &format!("/admin/v1/key-selectors/{del_id}")).await {
+                                Ok(_) => {
+                                    pending_delete.set(None);
+                                    on_msg.call("已删除 api-key 选择器".into());
+                                    reload_tick.set(reload_tick() + 1);
+                                }
+                                Err(ApiError::Unauthorized) => {
+                                    pending_delete.set(None);
+                                    on_unauth.call("会话已过期，请重新登录".into());
+                                }
+                                Err(e) => {
+                                    pending_delete.set(None);
+                                    on_msg.call(format!("删除失败: {e}"));
+                                }
+                            }
+                            busy_id.set(None);
+                        });
+                    }
+                },
             }
         }
     }
@@ -1538,41 +1735,115 @@ fn DictsPage(
     on_unauth: EventHandler<String>,
     on_msg: EventHandler<String>,
 ) -> Element {
-    let mut terms_text = use_signal(|| "星辰内部项目\nProjectApollo\ncorp-secret-db".to_string());
+    let mut terms_text = use_signal(String::new);
+    let mut loaded_count = use_signal(|| 0usize);
+    let mut loading = use_signal(|| true);
+    let mut saving = use_signal(|| false);
+    let mut reload_tick = use_signal(|| 0u64);
 
+    let auth_load = auth.clone();
+    use_effect(move || {
+        let _ = reload_tick();
+        let ctx = auth_load.clone();
+        loading.set(true);
+        spawn(async move {
+            match api::get_json::<DictionaryUpdateReq>(&ctx, "/admin/v1/dictionary").await {
+                Ok(resp) => {
+                    loaded_count.set(resp.terms.len());
+                    let joined = resp
+                        .terms
+                        .into_iter()
+                        .map(|t| t.term)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    terms_text.set(joined);
+                }
+                Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
+                Err(e) => on_msg.call(format!("拉取词典失败: {e}")),
+            }
+            loading.set(false);
+        });
+    });
+
+    let auth_save = auth.clone();
     let save = move |_| {
+        if saving() {
+            return;
+        }
+        saving.set(true);
+        let mut seen = std::collections::HashSet::new();
         let terms: Vec<DictionaryTermDto> = terms_text()
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && seen.insert((*l).to_string()))
             .map(|l| DictionaryTermDto {
                 term: l.to_string(),
                 category: EntityCategory::Custom,
             })
             .collect();
-        let ctx = auth.clone();
+        let count = terms.len();
+        let ctx = auth_save.clone();
         spawn(async move {
             let req = DictionaryUpdateReq { terms };
             match api::post_json_empty(&ctx, "/admin/v1/dictionary", &req, true).await {
-                Ok(_) => on_msg.call("双数组 Aho-Corasick 词典已无锁热更新".into()),
+                Ok(_) => {
+                    loaded_count.set(count);
+                    on_msg.call(format!("双数组 Aho-Corasick 词典已无锁热更新（共 {count} 条词条）"));
+                }
                 Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
                 Err(e) => on_msg.call(format!("更新失败: {e}")),
             }
+            saving.set(false);
         });
     };
 
+    let current_lines = terms_text()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .count();
+
     rsx! {
         div { class: "md3-card-elevated md3-col", style: "gap:14px",
-            div {
-                h3 { class: "md3-title-medium", "企业自定义词典热更新" }
-                div { class: "md3-body-small", "每行一个内部敏感词、项目代号或内网域名，实时编译至 daachorse 自动机" }
+            div { class: "md3-row-between",
+                div {
+                    h3 { class: "md3-title-medium", "企业自定义词典热更新" }
+                    div { class: "md3-body-small", "每行一个内部敏感词、项目代号或内网域名，保存后实时编译至 daachorse 自动机（自动去重空行）" }
+                }
+                div { class: "md3-row",
+                    span { class: "md3-chip md3-chip-secondary", "线上生效 {loaded_count()} 条 · 编辑区 {current_lines} 行" }
+                    button {
+                        class: "md3-btn md3-btn-tonal md3-btn-sm",
+                        disabled: loading() || saving(),
+                        onclick: move |_| reload_tick.set(reload_tick() + 1),
+                        "重新加载"
+                    }
+                }
             }
-            textarea { class: "md3-textarea", value: "{terms_text}", oninput: move |e| terms_text.set(e.value()) }
+            textarea {
+                class: "md3-textarea",
+                style: "min-height:240px",
+                placeholder: "每行输入一个需要脱敏的企业专有术语、项目代号或内部域名...",
+                value: "{terms_text}",
+                oninput: move |e| terms_text.set(e.value()),
+            }
             div { class: "md3-row",
-                button { class: "md3-btn md3-btn-filled", onclick: save, "应用并热加载" }
+                button {
+                    class: "md3-btn md3-btn-filled",
+                    disabled: saving() || loading(),
+                    onclick: save,
+                    if saving() { "热加载中..." } else { "应用并热加载" }
+                }
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionFilter {
+    All,
+    Active,
+    Revoked,
 }
 
 #[component]
@@ -1582,6 +1853,9 @@ fn SessionsPage(
     on_msg: EventHandler<String>,
 ) -> Element {
     let mut sessions = use_signal(Vec::<SessionSummaryDto>::new);
+    let mut filter = use_signal(|| SessionFilter::All);
+    let mut busy_id = use_signal(|| Option::<uuid::Uuid>::None);
+    let mut pending_revoke = use_signal(|| Option::<uuid::Uuid>::None);
     let mut reload_tick = use_signal(|| 0u64);
 
     let auth_load = auth.clone();
@@ -1597,20 +1871,55 @@ fn SessionsPage(
         });
     });
 
+    let all_sessions = sessions();
+    let active_count = all_sessions.iter().filter(|s| !s.revoked).count();
+    let visible: Vec<SessionSummaryDto> = all_sessions
+        .into_iter()
+        .filter(|s| match filter() {
+            SessionFilter::All => true,
+            SessionFilter::Active => !s.revoked,
+            SessionFilter::Revoked => s.revoked,
+        })
+        .collect();
+
     rsx! {
         div { class: "md3-card-elevated",
             div { class: "md3-row-between", style: "margin-bottom:14px",
                 div {
                     h3 { class: "md3-title-medium", "加密会话生命周期（零明文展示）" }
-                    div { class: "md3-body-small", "共 {sessions().len()} 条会话记录，撤销后立即销毁对应密文映射恢复权限" }
+                    div { class: "md3-body-small", "共 {sessions().len()} 条会话（活跃 {active_count}），撤销后立即销毁对应密文映射恢复权限" }
                 }
-                button { class: "md3-btn md3-btn-tonal md3-btn-sm", onclick: move |_| reload_tick.set(reload_tick() + 1), "刷新" }
+                div { class: "md3-row",
+                    div { class: "md3-segmented", role: "group",
+                        button {
+                            class: if filter() == SessionFilter::All { "md3-seg-btn active" } else { "md3-seg-btn" },
+                            onclick: move |_| filter.set(SessionFilter::All),
+                            "全部"
+                        }
+                        button {
+                            class: if filter() == SessionFilter::Active { "md3-seg-btn active" } else { "md3-seg-btn" },
+                            onclick: move |_| filter.set(SessionFilter::Active),
+                            "活跃"
+                        }
+                        button {
+                            class: if filter() == SessionFilter::Revoked { "md3-seg-btn active" } else { "md3-seg-btn" },
+                            onclick: move |_| filter.set(SessionFilter::Revoked),
+                            "已撤销"
+                        }
+                    }
+                    button { class: "md3-btn md3-btn-tonal md3-btn-sm", onclick: move |_| reload_tick.set(reload_tick() + 1), "刷新" }
+                }
             }
             div { class: "md3-table-wrap",
                 table { class: "md3-table",
-                    thead { tr { th { "Session ID" } th { "主体" } th { "Generation" } th { "状态" } th { "到期时间" } th { "操作" } } }
+                    thead { tr { th { "Session ID" } th { "主体" } th { "Generation" } th { "状态" } th { "空闲过期 (UTC)" } th { "操作" } } }
                     tbody {
-                        for s in sessions() {
+                        if visible.is_empty() {
+                            tr {
+                                td { colspan: "6", class: "md3-empty-cell", "当前筛选条件下暂无加密会话记录。" }
+                            }
+                        }
+                        for s in visible {
                             tr {
                                 td { class: "md3-mono", "{s.session_id}" }
                                 td { "{s.subject_id}" }
@@ -1622,28 +1931,13 @@ fn SessionsPage(
                                         span { class: "md3-chip md3-chip-ok", "活跃" }
                                     }
                                 }
-                                td { class: "md3-mono", "{short_rfc3339_time(&s.idle_expires_at)}" }
+                                td { class: "md3-mono", "{format_short_datetime(&s.idle_expires_at)}" }
                                 td {
                                     if !s.revoked {
                                         button {
                                             class: "md3-btn md3-btn-danger md3-btn-sm",
-                                            onclick: {
-                                                let ctx = auth.clone();
-                                                let sid = s.session_id;
-                                                move |_| {
-                                                    let ctx2 = ctx.clone();
-                                                    spawn(async move {
-                                                        match api::delete_empty(&ctx2, &format!("/admin/v1/sessions/{sid}")).await {
-                                                            Ok(_) => {
-                                                                on_msg.call("会话已撤销并擦除密文映射".into());
-                                                                reload_tick.set(reload_tick() + 1);
-                                                            }
-                                                            Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
-                                                            Err(e) => on_msg.call(e.to_string()),
-                                                        }
-                                                    });
-                                                }
-                                            },
+                                            disabled: busy_id() == Some(s.session_id),
+                                            onclick: move |_| pending_revoke.set(Some(s.session_id)),
                                             "撤销并擦除"
                                         }
                                     }
@@ -1654,6 +1948,42 @@ fn SessionsPage(
                 }
             }
         }
+
+        if let Some(sid) = pending_revoke() {
+            ConfirmDialog {
+                title: "确认撤销加密会话".to_string(),
+                message: format!("确定要撤销会话 {sid} 并擦除其密文映射吗？进行中的上下文将无法再还原该会话的历史占位符。"),
+                confirm_label: "撤销并擦除".to_string(),
+                danger: true,
+                busy: busy_id() == Some(sid),
+                on_cancel: move |_| pending_revoke.set(None),
+                on_confirm: {
+                    let ctx = auth.clone();
+                    move |_| {
+                        busy_id.set(Some(sid));
+                        let ctx2 = ctx.clone();
+                        spawn(async move {
+                            match api::delete_empty(&ctx2, &format!("/admin/v1/sessions/{sid}")).await {
+                                Ok(_) => {
+                                    pending_revoke.set(None);
+                                    on_msg.call("会话已撤销并擦除密文映射".into());
+                                    reload_tick.set(reload_tick() + 1);
+                                }
+                                Err(ApiError::Unauthorized) => {
+                                    pending_revoke.set(None);
+                                    on_unauth.call("会话已过期，请重新登录".into());
+                                }
+                                Err(e) => {
+                                    pending_revoke.set(None);
+                                    on_msg.call(e.to_string());
+                                }
+                            }
+                            busy_id.set(None);
+                        });
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -1662,22 +1992,37 @@ fn WorkersPage(
     auth: AuthContext,
     refresh_mode: RefreshMode,
     on_unauth: EventHandler<String>,
+    on_msg: EventHandler<String>,
 ) -> Element {
     let mut info = use_signal(|| Option::<WorkerStatusDto>::None);
+    let mut load_err = use_signal(|| Option::<String>::None);
+    let mut manual_tick = use_signal(|| 0u64);
+    let mut poll_task = use_signal(|| Option::<Task>::None);
+    let mut show_purge_confirm = use_signal(|| false);
+    let mut purging = use_signal(|| false);
 
     let auth_poll = auth.clone();
     use_effect(move || {
+        let _ = manual_tick();
         let mode = refresh_mode;
         let ctx = auth_poll.clone();
-        spawn(async move {
+        if let Some(prev) = poll_task.take() {
+            prev.cancel();
+        }
+        let task = spawn(async move {
             loop {
                 match api::get_json::<WorkerStatusDto>(&ctx, "/admin/v1/workers").await {
-                    Ok(w) => info.set(Some(w)),
+                    Ok(w) => {
+                        info.set(Some(w));
+                        load_err.set(None);
+                    }
                     Err(ApiError::Unauthorized) => {
                         on_unauth.call("会话已过期，请重新登录".into());
                         break;
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        load_err.set(Some(e.to_string()));
+                    }
                 }
                 let Some(ms) = mode.interval_ms() else {
                     break;
@@ -1685,10 +2030,32 @@ fn WorkersPage(
                 api::sleep_ms(ms).await;
             }
         });
+        poll_task.set(Some(task));
+    });
+
+    use_drop(move || {
+        if let Some(prev) = poll_task.take() {
+            prev.cancel();
+        }
     });
 
     let Some(w) = info() else {
-        return rsx! { div { class: "md3-card-elevated", "正在加载推理引擎与内存水位..." } };
+        return rsx! {
+            div { class: "md3-card-elevated md3-col", style: "gap:12px",
+                if let Some(err) = load_err() {
+                    div { class: "md3-alert-error", "拉取引擎状态失败: {err}" }
+                    div { class: "md3-row",
+                        button {
+                            class: "md3-btn md3-btn-filled md3-btn-sm",
+                            onclick: move |_| manual_tick.set(manual_tick() + 1),
+                            "立即重试"
+                        }
+                    }
+                } else {
+                    div { class: "md3-title-medium", "正在加载推理引擎与内存水位..." }
+                }
+            }
+        };
     };
 
     let mem_pct = ((w.req_budget_used as f64 / w.req_budget_cap.max(1) as f64) * 100.0).min(100.0);
@@ -1725,6 +2092,71 @@ fn WorkersPage(
                 badge_ok: peak_pct < 85.0,
             }
         }
+
+        div { class: "md3-card-elevated md3-row-between",
+            div {
+                h3 { class: "md3-title-medium", "存储与会话运维维护" }
+                div { class: "md3-body-small", "手动触发过期会话、失效管理会话及超期遥测统计记录清理（后台默认每 5 分钟自动执行）" }
+            }
+            div { class: "md3-row",
+                button {
+                    class: "md3-btn md3-btn-outlined md3-btn-sm",
+                    onclick: move |_| manual_tick.set(manual_tick() + 1),
+                    Icon { path: ICON_REFRESH, size: 16 }
+                    "刷新水位"
+                }
+                button {
+                    class: "md3-btn md3-btn-tonal md3-btn-sm",
+                    disabled: purging(),
+                    onclick: move |_| show_purge_confirm.set(true),
+                    if purging() { "清理中..." } else { "执行过期数据清理" }
+                }
+            }
+        }
+
+        if show_purge_confirm() {
+            ConfirmDialog {
+                title: "确认执行过期数据清理".to_string(),
+                message: "将立即清理已过期的加密会话、上游续期对象、失效管理会话及超出保留期的请求统计数据，不影响当前活跃会话。".to_string(),
+                confirm_label: "立即清理".to_string(),
+                danger: false,
+                busy: purging(),
+                on_cancel: move |_| show_purge_confirm.set(false),
+                on_confirm: {
+                    let ctx = auth.clone();
+                    move |_| {
+                        purging.set(true);
+                        let ctx2 = ctx.clone();
+                        spawn(async move {
+                            let empty = serde_json::json!({});
+                            match api::post_json::<serde_json::Value, MaintenancePurgeResp>(
+                                &ctx2,
+                                "/admin/v1/maintenance/purge",
+                                &empty,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    show_purge_confirm.set(false);
+                                    on_msg.call(format!("过期数据清理完成，共回收 {} 条记录", res.purged_rows));
+                                    manual_tick.set(manual_tick() + 1);
+                                }
+                                Err(ApiError::Unauthorized) => {
+                                    show_purge_confirm.set(false);
+                                    on_unauth.call("会话已过期，请重新登录".into());
+                                }
+                                Err(e) => {
+                                    show_purge_confirm.set(false);
+                                    on_msg.call(format!("维护清理失败: {e}"));
+                                }
+                            }
+                            purging.set(false);
+                        });
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -1737,6 +2169,9 @@ fn SandboxAuditPage(
     let mut input_text = use_signal(|| {
         "张三手机 13800138000，邮箱 alice@corp.cn，密钥 sk-proj-TestSecretKey987654321".to_string()
     });
+    let mut policy_name = use_signal(|| "default".to_string());
+    let mut policy_options = use_signal(|| vec!["default".to_string()]);
+    let mut running = use_signal(|| false);
     let mut result = use_signal(|| Option::<SandboxRunResp>::None);
     let mut audits = use_signal(Vec::<AuditEventDto>::new);
     let mut reload_tick = use_signal(|| 0u64);
@@ -1746,20 +2181,39 @@ fn SandboxAuditPage(
         let _ = reload_tick();
         let ctx = auth_load.clone();
         spawn(async move {
-            match api::get_json::<Vec<AuditEventDto>>(&ctx, "/admin/v1/audit?limit=25").await {
+            match api::get_json::<Vec<AuditEventDto>>(&ctx, "/admin/v1/audit?limit=30").await {
                 Ok(a) => audits.set(a),
                 Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
                 Err(e) => on_msg.call(e.to_string()),
+            }
+            if let Ok(revs) =
+                api::get_json::<Vec<ConfigRevisionDto>>(&ctx, "/admin/v1/config/revisions").await
+                && let Some(first) = revs.first()
+                && let Ok(cfg) = serde_yaml::from_str::<maskd_core::MaskdConfig>(&first.yaml_body)
+            {
+                let mut names: Vec<String> = cfg.policies.keys().cloned().collect();
+                names.sort();
+                if !names.is_empty() {
+                    policy_options.set(names);
+                }
             }
         });
     });
 
     let auth_run = auth.clone();
     let run_test = move |_| {
+        if running() {
+            return;
+        }
+        if input_text().trim().is_empty() {
+            on_msg.call("请输入待检测文本".into());
+            return;
+        }
+        running.set(true);
         let req = SandboxRunReq {
             text: input_text(),
             session_id: "admin-sandbox".into(),
-            policy_name: "default".into(),
+            policy_name: policy_name(),
         };
         let ctx = auth_run.clone();
         spawn(async move {
@@ -1778,15 +2232,27 @@ fn SandboxAuditPage(
                 Err(ApiError::Unauthorized) => on_unauth.call("会话已过期，请重新登录".into()),
                 Err(e) => on_msg.call(format!("沙盒执行失败: {e}")),
             }
+            running.set(false);
         });
     };
 
     rsx! {
         div { class: "md3-grid-2",
             div { class: "md3-card-elevated md3-col", style: "gap:12px",
-                div {
-                    h3 { class: "md3-title-medium", "在线检测与流式还原沙盒" }
-                    div { class: "md3-body-small", "验证当前规则与自定义词典对明文输入的脱敏替换及可逆还原结果" }
+                div { class: "md3-row-between",
+                    div {
+                        h3 { class: "md3-title-medium", "在线检测与流式还原沙盒" }
+                        div { class: "md3-body-small", "验证当前规则与自定义词典对明文输入的脱敏替换及可逆还原结果" }
+                    }
+                    select {
+                        class: "md3-select md3-select-compact",
+                        aria_label: "选择沙盒测试策略",
+                        value: "{policy_name}",
+                        onchange: move |e| policy_name.set(e.value()),
+                        for p in policy_options() {
+                            option { value: "{p}", "策略: {p}" }
+                        }
+                    }
                 }
                 textarea {
                     class: "md3-textarea",
@@ -1795,11 +2261,21 @@ fn SandboxAuditPage(
                     oninput: move |e| input_text.set(e.value()),
                 }
                 div { class: "md3-row",
-                    button { class: "md3-btn md3-btn-filled", onclick: run_test, "运行脱敏 + 还原测试" }
+                    button {
+                        class: "md3-btn md3-btn-filled",
+                        disabled: running(),
+                        onclick: run_test,
+                        if running() { "执行中..." } else { "运行脱敏 + 还原测试" }
+                    }
                 }
                 if let Some(res) = result() {
                     div { class: "md3-col", style: "gap:10px",
-                        span { class: "md3-chip md3-chip-primary", "检测耗时: {res.detect_us} µs · 命中 {res.spans.len()} 项实体" }
+                        div { class: "md3-row",
+                            span { class: "md3-chip md3-chip-primary", "检测耗时: {res.detect_us} µs · 命中 {res.spans.len()} 项实体" }
+                            for sp in &res.spans {
+                                span { class: "md3-chip md3-chip-secondary md3-mono", "{sp.category.as_tag()}" }
+                            }
+                        }
                         div { class: "md3-label-medium", "脱敏后文本（发往上游 LLM）" }
                         pre { class: "md3-card-tonal md3-mono", style: "white-space:pre-wrap;margin:0", "{res.masked_text}" }
                         div { class: "md3-label-medium", "还原后文本（返回客户端）" }
@@ -1814,15 +2290,20 @@ fn SandboxAuditPage(
                 }
                 div { class: "md3-table-wrap",
                     table { class: "md3-table",
-                        thead { tr { th { "操作者" } th { "动作" } th { "目标" } th { "结果" } th { "时间" } } }
+                        thead { tr { th { "操作者" } th { "动作" } th { "目标" } th { "结果" } th { "时间 (UTC)" } } }
                         tbody {
+                            if audits().is_empty() {
+                                tr {
+                                    td { colspan: "5", class: "md3-empty-cell", "暂无管理员审计记录。" }
+                                }
+                            }
                             for ev in audits() {
                                 tr {
                                     td { "{ev.actor}" }
                                     td { class: "md3-mono", "{ev.action}" }
                                     td { class: "md3-mono", "{ev.target_id}" }
                                     td { span { class: "md3-chip md3-chip-ok", "{ev.outcome}" } }
-                                    td { class: "md3-mono", "{short_rfc3339_time(&ev.created_at)}" }
+                                    td { class: "md3-mono", "{format_short_datetime(&ev.created_at)}" }
                                 }
                             }
                         }

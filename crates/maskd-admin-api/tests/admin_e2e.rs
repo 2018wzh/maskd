@@ -164,7 +164,34 @@ async fn admin_ui_assets_rbac_csrf_key_isolation_and_metrics() {
         .unwrap();
     assert_eq!(missing_del.status(), 404);
 
-    // 4. Sandbox test
+    // 4. Dictionary GET/POST roundtrip & Sandbox test
+    let dict_up = client
+        .post(format!("http://{addr}/admin/v1/dictionary"))
+        .header("cookie", &cookie_pair)
+        .header("x-csrf-token", &login_resp.csrf_token)
+        .json(&maskd_admin_types::DictionaryUpdateReq {
+            terms: vec![maskd_admin_types::DictionaryTermDto {
+                term: "ProjectNebula".into(),
+                category: maskd_core::EntityCategory::Custom,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dict_up.status(), 204);
+
+    let dict_get: maskd_admin_types::DictionaryUpdateReq = client
+        .get(format!("http://{addr}/admin/v1/dictionary"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dict_get.terms.len(), 1);
+    assert_eq!(dict_get.terms[0].term, "ProjectNebula");
+
     let sbx: SandboxRunResp = client
         .post(format!("http://{addr}/admin/v1/sandbox"))
         .header("cookie", &cookie_pair)

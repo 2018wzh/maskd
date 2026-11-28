@@ -10,6 +10,7 @@
 
 :root,
 [data-theme="light"] {
+  color-scheme: light;
   /* Color Roles — Primary (Blue-Teal Security Seed #006494) */
   --md-sys-color-primary: #006494;
   --md-sys-color-on-primary: #ffffff;
@@ -80,6 +81,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --md-sys-color-primary: #8ecdff;
   --md-sys-color-on-primary: #00344f;
   --md-sys-color-primary-container: #004b70;
@@ -954,7 +956,35 @@ body {
   min-width: 118px;
 }
 
+.md3-empty-cell {
+  text-align: center;
+  padding: 36px 16px !important;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 13px;
+}
+
+.md3-chip-unsaved {
+  background: #fef3c7;
+  color: #78350f;
+}
+
+[data-theme="dark"] .md3-chip-unsaved {
+  background: #451a03;
+  color: #fde68a;
+}
+
 @media (max-width: 820px) {
+  .md3-rail {
+    width: 68px;
+    padding: 12px 4px;
+  }
+  .md3-brand {
+    width: 44px;
+    height: 44px;
+  }
+  .md3-nav-pill {
+    width: 48px;
+  }
   .md3-grid-2 {
     grid-template-columns: 1fr;
   }

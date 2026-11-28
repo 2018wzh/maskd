@@ -105,7 +105,7 @@ jobs:
           find worker/opf-worker/build \( -type f -o -type l \) \( -name 'libggml*.so*' -o -name 'libggml*.dylib' \) -exec cp -a {} "$PKG_DIR/lib/" \;
           cp configs/*.yaml "$PKG_DIR/configs/"
           cp -r docs "$PKG_DIR/"
-          cp README.md LICENSE CHANGELOG.md "$PKG_DIR/"
+          cp README.md README.zh-CN.md LICENSE CHANGELOG.md "$PKG_DIR/"
           tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
 
       - name: Package release archive (Windows)
@@ -117,7 +117,7 @@ jobs:
           Copy-Item target/release/maskd.exe "$pkgDir/bin/"
           Copy-Item configs/*.yaml "$pkgDir/configs/"
           Copy-Item -Recurse docs "$pkgDir/docs"
-          Copy-Item README.md, LICENSE, CHANGELOG.md "$pkgDir/"
+          Copy-Item README.md, README.zh-CN.md, LICENSE, CHANGELOG.md "$pkgDir/"
           Compress-Archive -Path $pkgDir -DestinationPath "$pkgDir.zip"
 
       - name: Upload release archive

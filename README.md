@@ -9,6 +9,8 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 
+**English** · [简体中文](README.zh-CN.md)
+
 [Features](#features) · [Quick Start](#quick-start) · [Client Setup](#client--coding-agent-setup) · [Configuration](#configuration) · [CLI & API](#cli--endpoints) · [Architecture](#architecture) · [Benchmarks](#performance-highlights)
 
 </div>
@@ -56,19 +58,19 @@
 - **Encrypted Reversible Vault**: AES-256-GCM envelope encryption with HKDF domain separation, literal-escape anti-injection, and per-entity policies (`pseudonymize`, `redact`, `hash`, `block`, `allow`).
 - **Dual Storage Backends**: SQLite WAL with group commit for `local` mode; PostgreSQL 17 with `UNNEST` pipelined commits and restart-persistent `daily_quotas` for `serve` mode.
 - **Network & Transport Hardening**: Native Rustls TLS termination, bounded request decompression (`zstd`, `br`, `gzip`, `deflate`), RFC 9110 header sanitization, upstream SNI/IP split (`upstream.resolve`), and trusted reverse-proxy client IP forwarding.
-- **Embedded Admin Console & Observability**: Built-in Material Design 3 Dioxus WASM UI (embedded via `rust-embed`) with Argon2id + HttpOnly Cookie + CSRF/Origin protection, `/healthz` and `/readyz` probes, and Prometheus `/metrics`.
+- **Embedded Admin Console & Native Desktop App**: Built-in Material Design 3 Dioxus 0.7 WASM UI (embedded via `rust-embed`) with a Visual Policy & Route Editor (live bidirectional YAML sync), API key management & deletion, live dictionary hot-reload, session revocation, maintenance purge, and redaction sandbox. Native desktop installers (`.msi`/`.exe`, `.dmg`, `.deb`/`.AppImage`) connect directly to local `maskd local` without login, while Web browsers and `serve` mode enforce Argon2id + HttpOnly Cookie/Bearer + CSRF/Origin authentication. Also exposes `/healthz`, `/readyz`, and Prometheus `/metrics`.
 
 ---
 
 ## Quick Start
 
-### Option 1: Pre-built Release Binaries (Linux, macOS, Windows)
+### Option 1: Pre-built Release Binaries & Desktop Installers (Linux, macOS, Windows)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/2018wzh/maskd/releases) (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `windows-x86_64`). All release binaries bundle the embedded Admin Console UI.
+Download the archive for your platform from [GitHub Releases](https://github.com/2018wzh/maskd/releases) (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `windows-x86_64`, all bundling the embedded Web Admin Console) as well as native Desktop Console installers (`.msi`/`.exe`, `.dmg`, `.deb`/`.AppImage`).
 
 **Linux / macOS:**
 ```bash
-VERSION=v0.2.1
+VERSION=v0.3.0
 TARGET=linux-x86_64 # or linux-aarch64, macos-aarch64
 curl -fSLO "https://github.com/2018wzh/maskd/releases/download/${VERSION}/maskd-${VERSION}-${TARGET}.tar.gz"
 tar -xzf "maskd-${VERSION}-${TARGET}.tar.gz"
@@ -90,7 +92,7 @@ export DYLD_LIBRARY_PATH="$PWD/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" # m
 
 **Windows (`x86_64`, PowerShell):**
 ```powershell
-$VERSION = "v0.2.1"
+$VERSION = "v0.3.0"
 Invoke-WebRequest "https://github.com/2018wzh/maskd/releases/download/$VERSION/maskd-$VERSION-windows-x86_64.zip" -OutFile "maskd.zip"
 Expand-Archive maskd.zip -DestinationPath .
 cd "maskd-$VERSION-windows-x86_64"
@@ -99,7 +101,9 @@ $env:MASKD_ADMIN_BOOTSTRAP = "dev-admin-password"
 .\bin\maskd.exe local --config .\configs\local.example.yaml --no-opf
 ```
 
-> **Platform note:** Deterministic rules, all 5 LLM protocols, AES-256-GCM Vault, SQLite/PostgreSQL, TLS, and the embedded Admin Console run natively on Linux, macOS, and Windows. The process-isolated C++ `opf-worker` is supported on Linux (`/dev/shm` + UDS), macOS (`$TMPDIR` + UDS), and Windows via WSL2/Docker.
+> **Desktop direct access:** Launch `maskd-desktop` after starting local `maskd local` to manage `http://127.0.0.1:8788` directly without logging in. Browser access (`http://127.0.0.1:8788`) uses `admin` + `MASKD_ADMIN_BOOTSTRAP`.
+>
+> **Platform note:** Deterministic rules, all 5 LLM protocols, AES-256-GCM Vault, SQLite/PostgreSQL, TLS, the embedded Admin Console, and the native Desktop App run natively on Linux, macOS, and Windows. The process-isolated C++ `opf-worker` is supported on Linux (`/dev/shm` + UDS), macOS (`$TMPDIR` + UDS), and Windows via WSL2/Docker.
 
 ### Option 2: Docker & Docker Compose
 
@@ -296,6 +300,7 @@ Supported `EntityCategory` tags: `PERSON`, `PHONE`, `EMAIL`, `ADDRESS`, `ID_CARD
 | `maskd check-config --config <path>` | Validate YAML schema, limits, TLS pairs, and `upstream.resolve` hostnames offline |
 | `maskd bench [--skip-opf] [--model-dir <dir>] [--worker-bin <path>]` | Run L0–L5 throughput, cache, streaming restoration, and fail-closed verification suite |
 | `maskd admin --config <path> add-key --key <k> --subject <s>` | Register an API key selector for `key_allowlist` mode |
+| `maskd admin --config <path> delete-key --id <uuid>` | Delete a registered API key selector and evict it from memory immediately |
 | `maskd admin --config <path> create-user --username <u> --password <p>` | Create an Admin Console user (`admin`, `operator`, or `viewer`) |
 | `maskd admin --config <path> backup --out <path>` | Create a consistent SQLite database backup |
 

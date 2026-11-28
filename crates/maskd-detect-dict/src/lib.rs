@@ -17,6 +17,7 @@ struct CompiledDictionary {
     automaton: Option<DoubleArrayAhoCorasick<u32>>,
     categories: Vec<EntityCategory>,
     is_ascii_word: Vec<bool>,
+    entries: Vec<DictionaryEntry>,
 }
 
 pub struct DictionaryDetector {
@@ -31,6 +32,7 @@ impl DictionaryDetector {
                 automaton: None,
                 categories: Vec::new(),
                 is_ascii_word: Vec::new(),
+                entries: Vec::new(),
             }),
             revision: AtomicU64::new(1),
         }
@@ -38,6 +40,10 @@ impl DictionaryDetector {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn entries(&self) -> Vec<DictionaryEntry> {
+        self.compiled.load().entries.clone()
     }
 
     pub fn from_entries(entries: &[DictionaryEntry]) -> Self {
@@ -63,15 +69,21 @@ impl DictionaryDetector {
         let mut patterns = Vec::new();
         let mut categories = Vec::new();
         let mut is_ascii_word = Vec::new();
+        let mut stored_entries = Vec::new();
 
-        for (idx, ent) in entries.iter().enumerate() {
+        for ent in entries {
             let trimmed = ent.term.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            patterns.push((trimmed.to_string(), idx as u32));
+            let val_idx = categories.len() as u32;
+            patterns.push((trimmed.to_string(), val_idx));
             categories.push(ent.category);
             is_ascii_word.push(trimmed.is_ascii());
+            stored_entries.push(DictionaryEntry {
+                term: trimmed.to_string(),
+                category: ent.category,
+            });
         }
 
         let automaton = if patterns.is_empty() {
@@ -88,6 +100,7 @@ impl DictionaryDetector {
             automaton,
             categories,
             is_ascii_word,
+            entries: stored_entries,
         }));
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
