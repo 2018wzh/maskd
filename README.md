@@ -191,8 +191,10 @@ A host that produces the provider traffic itself — an Electron coding harness,
 run the same engine inside its own process instead of pointing a base URL at the proxy. The
 `maskd-napi` addon exposes `maskBody` / `openRestorer` / `restoreBody` over `maskd-engine`, so
 request masking and streaming restoration need no port, no child process, and no admin console.
-Rules-only detection; the ML detector still requires the isolated worker. See
-[docs/napi-integration.md](docs/napi-integration.md).
+The neural detector is available too: the engine drives the same isolated `opf-worker`, reports
+readiness (`missing_model`, `missing_worker`, `starting`, `ready`, `unsupported_platform`) instead
+of failing, and keeps detection rules-only until it can start. The worker itself is POSIX-only, so
+native Windows runs rules-only. See [docs/napi-integration.md](docs/napi-integration.md).
 
 ### Client Configuration Snippets
 

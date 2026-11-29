@@ -80,11 +80,76 @@ call fails or is aborted. Tokens expire after five minutes and the registry evic
 `0600`. Keeping the directory stable across restarts preserves alias continuity; deleting it makes
 previously issued aliases unrestorable.
 
+## Neural detection (OPF)
+
+The in-process engine can drive the same isolated `opf-worker` the proxy uses, so the
+ML detector works without a listener:
+
+```ts
+const engine = MaskdEngine.open({
+  dataDir,
+  inferenceJson: JSON.stringify({
+    enabled: true,
+    model_dir: `${dataDir}/models/privacy-filter`,
+    worker_bin: `${dataDir}/bin/opf-worker`,
+    device: 'auto',          // auto | cpu | cuda (cuda needs a worker built with OPF_CUDA=ON)
+    normal_workers: 1,
+    bulk_workers: 1,
+    threads_per_worker: 8,
+  }),
+})
+JSON.parse(engine.opfStatus())   // { state, reason, device, workers, model_dir, missing, ... }
+```
+
+`opfStatus()` states and what a host should do with them:
+
+| State | Meaning | Host action |
+|---|---|---|
+| `disabled` | `inference.enabled` is false | nothing |
+| `starting` | worker pool spawned, model still loading | poll `refreshOpfHealth()`, show progress |
+| `ready` | the pool answered a probe | show counters |
+| `degraded` | loaded but unhealthy (worker died, probe timed out) | show the reason; the pool respawns on demand |
+| `missing_model` | required files absent; `missing` lists them | offer a model download |
+| `missing_worker` | `worker_bin` not found | point the user at the build script |
+| `unsupported_platform` | native Windows: see below | explain the platform limit |
+| `failed` | load error, message verbatim | surface it |
+
+Two rules make this safe for a long-lived host:
+
+- **Opening never fails because of the detector.** A missing model or an unsupported
+  platform leaves the engine in rules-only mode and records the reason, so request
+  masking keeps working.
+- **The policy gate follows the loaded detector.** The engine sets
+  `policy.enable_opf = <detector loaded>`. If it set the gate for a detector that is
+  not there, every request would fail with `maskd_detect_unavailable`; instead a host
+  that turns OPF on without a model simply keeps rules-only detection.
+
+`configureInference(json)` swaps the detector in place: the previous pool is dropped
+(workers exit) and a new one spawns off the JavaScript thread. `stats()` then reports
+`opfEnabled`, `opfState`, `opfTokens`, `opfForwardTokens`, `opfCacheHits`, `opfErrors`,
+and `opfRespawns`.
+
+### Model provisioning
+
+`maskd model pull` remains the CLI path. Hosts may instead download the four files
+from the pinned revisions listed in `crates/maskd-cli` (or in the DSH plugin's
+`model.js`), then check readiness with `inspectModel(dir, ggufFilename)` — it reports
+present/missing names and byte counts without loading the tokenizer.
+
+### Why Windows cannot run the worker
+
+The worker uses POSIX shared memory (`shm_open`/`mmap`) and a Unix domain socket for its
+control channel; `maskd-detect-opf` ships a `#[cfg(not(unix))]` stub that refuses to
+start on native Windows with `maskd_opf_unsupported_platform`. That is a property of the
+upstream design, not of this addon: build and run on Linux, macOS, or WSL2.
+
+The `pf` library itself does build with MSVC — `privacy-filter.cpp` needs two one-line
+fixes (it passes `-Wextra` to the compiler unconditionally and does not define
+`_USE_MATH_DEFINES`), after which `cmake -G Ninja` produces `pf.lib`. A Windows worker
+would still need a port of the shared-memory and socket layer on both sides.
+
 ## Limits
 
-- **Rules only.** `enable_opf` is forced off: the neural detector needs the isolated C++ worker and
-  GGUF weights, which an in-process host cannot provide. Chinese PII, global PII, secrets, and
-  dictionary rules all run.
 - **No HTTP surface.** No proxy listener, admin API, Prometheus endpoint, or PostgreSQL store.
 - **No lineage persistence.** `previous_response_id` / continuation-token lineage is not committed.
   A host that replays full conversation history each turn re-masks it, which yields the same aliases.

@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **In-Process Engine and Node-API Addon**: Added `maskd-engine`, a library facade over the existing detection, vault, protocol-splicing, and SSE-restoration crates, plus `maskd-napi`, a `panic = "unwind"` Node-API addon built as its own workspace. Hosts that produce provider traffic themselves — Electron coding harnesses, SDK bridges — can now mask requests and restore responses without a listener, child process, or admin console. Rules-only by design: the OPF detector still requires the isolated worker. See `docs/napi-integration.md`.
+- **In-Process Engine and Node-API Addon**: Added `maskd-engine`, a library facade over the existing detection, vault, protocol-splicing, and SSE-restoration crates, plus `maskd-napi`, a `panic = "unwind"` Node-API addon built as its own workspace. Hosts that produce provider traffic themselves — Electron coding harnesses, SDK bridges — can now mask requests and restore responses without a listener, child process, or admin console. See `docs/napi-integration.md`.
+- **Neural Detector (OPF) in the In-Process Engine**: `MaskEngine` can drive the same isolated `opf-worker` as the proxy (`inference` config on `EngineConfig`, `opfStatus()` / `refreshOpfHealth()` / `configureInference()` on the addon). Opening never fails because the detector is unavailable: a missing model, missing worker, or non-Unix platform leaves detection rules-only and reports the reason, and the policy-level `enable_opf` gate follows whether a detector actually loaded so requests never fail with `maskd_detect_unavailable`. Counters now cover neural tokens, forwarded tokens, window-cache hits, errors, and worker respawns.
+- **OPF Wiring Tests Without the Model**: `tests/opf_backend.rs` injects a mock `AsyncDetectorBackend` to prove neural spans merge into masking and that counters move on any platform, plus an `#[ignore]`d end-to-end test that runs the real worker when `MASKD_OPF_WORKER` and `MASKD_OPF_MODEL_DIR` are set.
 
 ## [0.4.0] - 2026-11-28
 

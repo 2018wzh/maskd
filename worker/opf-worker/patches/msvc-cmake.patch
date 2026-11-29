@@ -1,0 +1,31 @@
+From: maskd maintainers
+Subject: [PATCH] build with MSVC
+
+`privacy-filter.cpp` passes GNU warning flags to the compiler unconditionally and
+relies on `M_PI` without defining `_USE_MATH_DEFINES`. Both break an MSVC build of
+the `pf` library, which `worker/opf-worker` links against.
+
+Apply to the privacy-filter.cpp checkout before configuring with MSVC:
+
+    git -C worker/opf-worker/third_party/privacy-filter.cpp apply ../../patches/msvc-cmake.patch
+
+After this patch the library builds on Windows (`cmake -G Ninja -DPF_BUILD_TOOLS=OFF
+-DPF_BUILD_TESTS=OFF && cmake --build . --target pf`). The `opf-worker` target itself
+still needs the shared-memory and Unix-domain-socket transport ported before it can
+link on Windows; this patch only covers the inference library.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -58,7 +58,12 @@
+ target_include_directories(pf PUBLIC include)
+ target_link_libraries(pf PUBLIC ggml)
+-target_compile_options(pf PRIVATE -Wall -Wextra)
++if (MSVC)
++    target_compile_options(pf PRIVATE /W4)
++    target_compile_definitions(pf PRIVATE _USE_MATH_DEFINES)
++else()
++    target_compile_options(pf PRIVATE -Wall -Wextra)
++endif()
+ 
+ if (PF_BUILD_TOOLS)
+     add_executable(pf-cli tools/pf-cli.cpp)

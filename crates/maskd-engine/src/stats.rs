@@ -33,6 +33,14 @@ pub struct StatsSnapshot {
     pub p50_mask_us: u64,
     pub p95_mask_us: u64,
     pub categories: BTreeMap<String, u64>,
+    /// Neural detector participation.
+    pub opf_enabled: bool,
+    pub opf_state: String,
+    pub opf_tokens: u64,
+    pub opf_forward_tokens: u64,
+    pub opf_cache_hits: u64,
+    pub opf_errors: u64,
+    pub opf_respawns: u64,
 }
 
 /// Live counter set owned by one [`crate::MaskEngine`].
@@ -48,6 +56,10 @@ pub struct EngineStats {
     restore_bytes: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    opf_tokens: AtomicU64,
+    opf_forward_tokens: AtomicU64,
+    opf_cache_hits: AtomicU64,
+    opf_errors: AtomicU64,
     latency: Vec<AtomicU64>,
     categories: Mutex<BTreeMap<String, u64>>,
 }
@@ -72,9 +84,31 @@ impl EngineStats {
             restore_bytes: AtomicU64::new(0),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            opf_tokens: AtomicU64::new(0),
+            opf_forward_tokens: AtomicU64::new(0),
+            opf_cache_hits: AtomicU64::new(0),
+            opf_errors: AtomicU64::new(0),
             latency: (0..LATENCY_BUCKETS).map(|_| AtomicU64::new(0)).collect(),
             categories: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Record neural-detector work for one detection pass.
+    ///
+    /// `present` is false when the engine runs rules-only, so a host can tell
+    /// "no spans" apart from "the neural detector never ran".
+    pub fn record_opf(&self, tokens: u64, forward_tokens: u64, cache_hits: u64, present: bool) {
+        if !present {
+            return;
+        }
+        self.opf_tokens.fetch_add(tokens, Ordering::Relaxed);
+        self.opf_forward_tokens
+            .fetch_add(forward_tokens, Ordering::Relaxed);
+        self.opf_cache_hits.fetch_add(cache_hits, Ordering::Relaxed);
+    }
+
+    pub fn record_opf_error(&self) {
+        self.opf_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one successfully masked request.
@@ -127,6 +161,9 @@ impl EngineStats {
     }
 
     /// Detached snapshot with percentiles resolved.
+    ///
+    /// Neural-detector fields are filled by the engine, which owns the detector;
+    /// this method reports the counters it can see.
     pub fn snapshot(&self) -> StatsSnapshot {
         StatsSnapshot {
             requests_masked: self.requests_masked.load(Ordering::Relaxed),
@@ -147,6 +184,13 @@ impl EngineStats {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            opf_enabled: false,
+            opf_state: "disabled".to_string(),
+            opf_tokens: self.opf_tokens.load(Ordering::Relaxed),
+            opf_forward_tokens: self.opf_forward_tokens.load(Ordering::Relaxed),
+            opf_cache_hits: self.opf_cache_hits.load(Ordering::Relaxed),
+            opf_errors: self.opf_errors.load(Ordering::Relaxed),
+            opf_respawns: 0,
         }
     }
 

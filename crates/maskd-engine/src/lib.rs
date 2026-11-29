@@ -17,6 +17,7 @@
 //! C++ worker), HTTP transport, admin API, metrics endpoint, and PostgreSQL
 //! storage. Rules-only detection is what an in-process host can run safely.
 
+pub mod opf;
 pub mod protocol;
 pub mod restore;
 pub mod stats;
@@ -29,14 +30,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dashmap::DashMap;
 use maskd_core::{
-    CoverageStatus, DispatchBarrierPair, EntityAction, EntityCategory, LimitsConfig, MaskdConfig,
-    MaskdError, PlaceholderConfig, PolicyConfig, ProtocolKind, Result as MaskdResult, ScanUnit, Span,
-    ToolArgsRestoreMode,
+    CoverageStatus, DispatchBarrierPair, EntityAction, EntityCategory, InferenceConfig, LimitsConfig,
+    MaskdConfig, MaskdError, PlaceholderConfig, PolicyConfig, ProtocolKind, Result as MaskdResult,
+    ScanUnit, Span, ToolArgsRestoreMode,
 };
 pub use maskd_core::ProtocolKind as Protocol;
 use maskd_crypto::MasterKeyring;
+use maskd_detect_core::AsyncDetectorBackend;
 use maskd_detect_dict::{DictionaryDetector, DictionaryEntry};
-use maskd_detect_opf::DetectionPipeline;
+use maskd_detect_opf::{DetectionPipeline, OpfDetector};
 use maskd_protocol::{
     AnthropicChatAdapter, GeminiAdapter, OpenAiChatAdapter, OpenAiResponsesAdapter, RewritePlan,
     apply_rewrite_plan, flatten_chunks,
@@ -47,6 +49,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub use opf::{ModelReadiness, OpfStatus, inspect_model_dir, supported as opf_supported};
 pub use restore::EngineRestorer;
 pub use stats::{EngineStats, StatsSnapshot};
 
@@ -104,6 +107,12 @@ pub struct EngineConfig {
     pub session_abs_ttl_secs: u64,
     /// Upper bound on outstanding restore tokens (one per masked request).
     pub max_pending_restores: usize,
+    /// Neural detector (OPF) wiring. Disabled by default, exactly as in `maskd`.
+    pub inference: InferenceConfig,
+    /// Detector cache sizing; `inference` reads `unit_cache_bytes` from here.
+    pub cache: maskd_core::CacheConfig,
+    /// Tenant key for detector caches. All-zero derives one from the subject.
+    pub cache_key: [u8; 32],
 }
 
 impl EngineConfig {
@@ -121,7 +130,21 @@ impl EngineConfig {
             session_idle_ttl_secs: base.session.idle_ttl_secs,
             session_abs_ttl_secs: base.session.absolute_ttl_secs,
             max_pending_restores: 1024,
+            inference: base.inference.clone(),
+            cache: base.cache.clone(),
+            cache_key: [0u8; 32],
         }
+    }
+
+    /// Cache key actually used, derived from the subject when unset.
+    pub fn resolved_cache_key(&self) -> [u8; 32] {
+        if self.cache_key.iter().any(|byte| *byte != 0) {
+            return self.cache_key;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"maskd-engine/v1/opf-cache/");
+        hasher.update(self.subject_id.as_bytes());
+        hasher.finalize().into()
     }
 }
 
@@ -158,14 +181,24 @@ struct PendingRestore {
 const RESTORE_TTL: Duration = Duration::from_secs(300);
 const SESSION_CACHE_CAP: usize = 2048;
 
+/// One live neural detector: the concrete worker-backed detector when this engine
+/// owns it, plus the backend the pipeline actually calls.
+struct OpfRuntime {
+    detector: Option<Arc<OpfDetector>>,
+    backend: Arc<dyn AsyncDetectorBackend>,
+}
+
 /// A live in-process masking engine.
 pub struct MaskEngine {
     config: EngineConfig,
     store: MaskdStore,
     vault: Arc<VaultService>,
-    pipeline: Arc<DetectionPipeline>,
+    pipeline: std::sync::RwLock<Arc<DetectionPipeline>>,
     dict: Arc<DictionaryDetector>,
     policy: std::sync::RwLock<PolicyConfig>,
+    inference: std::sync::RwLock<InferenceConfig>,
+    opf: std::sync::RwLock<Option<OpfRuntime>>,
+    opf_status: Arc<std::sync::RwLock<OpfStatus>>,
     stats: Arc<EngineStats>,
     sessions: DashMap<String, SessionHandle>,
     restores: DashMap<String, PendingRestore>,
@@ -173,7 +206,29 @@ pub struct MaskEngine {
 
 impl MaskEngine {
     /// Open (or create) the engine state under `config.data_dir`.
+    ///
+    /// An unavailable neural detector never fails the open: rules-only detection
+    /// stays available and [`MaskEngine::opf_status`] explains what is missing.
     pub async fn open(config: EngineConfig) -> EngineResult<Self> {
+        Self::open_with(config, None).await
+    }
+
+    /// Open with an injected neural backend instead of loading the OPF worker.
+    ///
+    /// Exposed for tests and for hosts that bring their own `AsyncDetectorBackend`
+    /// (a benchmark harness, a remote detector). A real host uses [`Self::open`].
+    #[doc(hidden)]
+    pub async fn open_with_opf_backend(
+        config: EngineConfig,
+        backend: Arc<dyn AsyncDetectorBackend>,
+    ) -> EngineResult<Self> {
+        Self::open_with(config, Some(backend)).await
+    }
+
+    async fn open_with(
+        config: EngineConfig,
+        injected: Option<Arc<dyn AsyncDetectorBackend>>,
+    ) -> EngineResult<Self> {
         std::fs::create_dir_all(&config.data_dir).map_err(|error| {
             EngineError::Setup(format!(
                 "creating data directory {}: {error}",
@@ -202,21 +257,68 @@ impl MaskEngine {
             config.placeholder.clone(),
         ));
 
+        let mut policy = config.policy.clone();
+        let cache_key = config.resolved_cache_key();
+        let (runtime, status) = match injected {
+            Some(backend) => {
+                let status = if config.inference.enabled {
+                    OpfStatus::starting(&config.inference)
+                } else {
+                    OpfStatus::disabled()
+                };
+                (
+                    Some(OpfRuntime {
+                        detector: None,
+                        backend,
+                    }),
+                    status,
+                )
+            }
+            None => {
+                let (detector, status) = opf::load(
+                    &config.inference,
+                    &config.cache,
+                    cache_key,
+                    config.limits.max_scan_tokens,
+                    config.limits.max_decoded_text_bytes,
+                );
+                let runtime = detector.map(|detector| {
+                    let backend: Arc<dyn AsyncDetectorBackend> = detector.clone();
+                    OpfRuntime {
+                        detector: Some(detector),
+                        backend,
+                    }
+                });
+                (runtime, status)
+            }
+        };
+        // The policy gate follows the detector that actually loaded. A detected
+        // but unavailable backend (missing model, unsupported platform, failed
+        // load) leaves detection rules-only instead of failing every request
+        // with `maskd_detect_unavailable`; `opf_status` carries the reason.
+        policy.enable_opf = runtime.is_some();
         let dict = Arc::new(DictionaryDetector::empty());
-        reload_dictionary(&dict, &config.policy);
-        let pipeline = Arc::new(DetectionPipeline::new(Arc::clone(&dict), None));
+        reload_dictionary(&dict, &policy);
 
-        Ok(Self {
-            policy: std::sync::RwLock::new(config.policy.clone()),
+        let backend = runtime.as_ref().map(|runtime| Arc::clone(&runtime.backend));
+        let pipeline = build_pipeline(&dict, backend, &config.limits, &config.cache, cache_key);
+
+        let engine = Self {
+            policy: std::sync::RwLock::new(policy),
+            inference: std::sync::RwLock::new(config.inference.clone()),
             config,
             store,
             vault,
-            pipeline,
+            pipeline: std::sync::RwLock::new(pipeline),
             dict,
+            opf: std::sync::RwLock::new(runtime),
+            opf_status: Arc::new(std::sync::RwLock::new(status)),
             stats: Arc::new(EngineStats::new()),
             sessions: DashMap::new(),
             restores: DashMap::new(),
-        })
+        };
+        engine.spawn_opf_warmup();
+        Ok(engine)
     }
 
     /// Detached configuration snapshot (data dir, subject, limits, policy).
@@ -229,20 +331,176 @@ impl MaskEngine {
         &self.store
     }
 
+    /// Current neural detector state.
+    pub fn opf_status(&self) -> OpfStatus {
+        self.opf_status
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| OpfStatus::failed("opf status lock poisoned".into()))
+    }
+
+    /// Probe the neural backend and fold the answer into the reported status.
+    pub async fn refresh_opf_health(&self) -> OpfStatus {
+        let backend = self
+            .opf
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|runtime| Arc::clone(&runtime.backend)));
+        let Some(backend) = backend else {
+            return self.opf_status();
+        };
+        let healthy = backend.is_healthy().await;
+        let current = self.opf_status();
+        let next = opf::settle(&current, healthy, None);
+        if let Ok(mut guard) = self.opf_status.write() {
+            *guard = next.clone();
+        }
+        if !healthy {
+            self.stats.record_opf_error();
+        }
+        next
+    }
+
+    /// Replace the neural detector configuration and rebuild the detection pipeline.
+    ///
+    /// Dropping the previous detector shuts its worker pool down, so this is how a
+    /// host applies a device/worker/model change without restarting the process.
+    pub fn configure_inference(&self, inference: InferenceConfig) -> EngineResult<OpfStatus> {
+        let cache_key = self.config.resolved_cache_key();
+        let (detector, status) = opf::load(
+            &inference,
+            &self.config.cache,
+            cache_key,
+            self.config.limits.max_scan_tokens,
+            self.config.limits.max_decoded_text_bytes,
+        );
+        let runtime = detector.map(|detector| {
+            let backend: Arc<dyn AsyncDetectorBackend> = detector.clone();
+            OpfRuntime {
+                detector: Some(detector),
+                backend,
+            }
+        });
+        let backend = runtime.as_ref().map(|runtime| Arc::clone(&runtime.backend));
+        let pipeline = build_pipeline(
+            &self.dict,
+            backend,
+            &self.config.limits,
+            &self.config.cache,
+            cache_key,
+        );
+        {
+            let mut guard = self
+                .pipeline
+                .write()
+                .map_err(|_| EngineError::Setup("pipeline lock poisoned".into()))?;
+            *guard = pipeline;
+        }
+        let opf_loaded = runtime.is_some();
+        {
+            let mut guard = self
+                .opf
+                .write()
+                .map_err(|_| EngineError::Setup("opf lock poisoned".into()))?;
+            *guard = runtime;
+        }
+        {
+            let mut guard = self
+                .inference
+                .write()
+                .map_err(|_| EngineError::Setup("inference lock poisoned".into()))?;
+            *guard = inference.clone();
+        }
+        // The engine owns the policy-level gate: it follows the detector that is
+        // actually loaded, so a missing model never fails every request.
+        if let Ok(mut guard) = self.policy.write() {
+            guard.enable_opf = opf_loaded;
+        }
+        if let Ok(mut guard) = self.opf_status.write() {
+            *guard = status.clone();
+        }
+        self.spawn_opf_warmup();
+        Ok(status)
+    }
+
+    /// Start the worker warmup probe in the background so `open` never blocks on model load.
+    fn spawn_opf_warmup(&self) {
+        let Some((detector, backend)) = self.opf.read().ok().and_then(|guard| {
+            guard.as_ref().map(|runtime| {
+                (
+                    runtime.detector.as_ref().map(Arc::clone),
+                    Arc::clone(&runtime.backend),
+                )
+            })
+        }) else {
+            return;
+        };
+        let status = Arc::clone(&self.opf_status);
+        let stats = Arc::clone(&self.stats);
+        tokio::spawn(async move {
+            let (healthy, detail) = match detector {
+                Some(detector) => {
+                    let outcome = detector.warmup().await;
+                    let detail = outcome.as_ref().err().map(|error| error.to_string());
+                    (outcome.is_ok() && detector.is_healthy().await, detail)
+                }
+                // An injected backend has no model to load; a health probe is the warmup.
+                None => (backend.is_healthy().await, None),
+            };
+            if let Ok(mut guard) = status.write() {
+                let settled = opf::settle(&guard, healthy, detail);
+                *guard = settled;
+            }
+            if !healthy {
+                stats.record_opf_error();
+            }
+        });
+    }
+
+    fn pipeline_handle(&self) -> EngineResult<Arc<DetectionPipeline>> {
+        self.pipeline
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .map_err(|_| EngineError::Setup("pipeline lock poisoned".into()))
+    }
+
     /// Replace the active policy and hot-reload its dictionary terms.
+    ///
+    /// `enable_opf` is owned by the engine (it follows whether a neural detector is
+    /// loaded), so a host policy update cannot silently bypass the detector.
     pub fn update_policy(&self, policy: PolicyConfig) -> EngineResult<()> {
         reload_dictionary(&self.dict, &policy);
+        let opf_loaded = self
+            .opf
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
         let mut guard = self
             .policy
             .write()
             .map_err(|_| EngineError::Setup("policy lock poisoned".into()))?;
         *guard = policy;
+        guard.enable_opf = opf_loaded;
         Ok(())
     }
 
-    /// Live counters.
+    /// Live counters, with the neural detector's participation folded in.
     pub fn stats(&self) -> StatsSnapshot {
-        self.stats.snapshot()
+        let mut snapshot = self.stats.snapshot();
+        let status = self.opf_status();
+        snapshot.opf_enabled = self
+            .inference
+            .read()
+            .map(|guard| guard.enabled)
+            .unwrap_or(false);
+        snapshot.opf_state = status.state.clone();
+        snapshot.opf_respawns = self
+            .opf
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|runtime| runtime.backend.respawn_count()))
+            .unwrap_or(0);
+        snapshot
     }
 
     /// Detect sensitive spans in plain text without touching the vault.
@@ -468,10 +726,11 @@ impl MaskEngine {
         if units.is_empty() {
             return Ok(Default::default());
         }
+        let pipeline = self.pipeline_handle()?;
         let scanned: u64 = units.iter().map(|unit| unit.text.len() as u64).sum();
         let isolation_domain = format!("{}:{}", session.subject_id, session.session_id);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let future = self.pipeline.detect_all_with_budget(
+        let future = pipeline.detect_all_with_budget(
             &isolation_domain,
             units,
             policy,
@@ -480,13 +739,27 @@ impl MaskEngine {
         );
         let timeout = effective_detect_timeout(policy.timeout_ms, scanned);
         match tokio::time::timeout(timeout, future).await {
-            Ok(Ok(output)) => Ok(output),
+            Ok(Ok(output)) => {
+                self.stats.record_opf(
+                    output.opf_tokens,
+                    output.forward_tokens,
+                    output.cache_hits,
+                    pipeline.has_opf(),
+                );
+                Ok(output)
+            }
             Ok(Err(error)) => {
                 self.stats.record_mask_error();
+                if pipeline.has_opf() {
+                    self.stats.record_opf_error();
+                }
                 Err(error.into())
             }
             Err(_) => {
                 self.stats.record_mask_error();
+                if pipeline.has_opf() {
+                    self.stats.record_opf_error();
+                }
                 Err(EngineError::Maskd(MaskdError::ServiceUnavailable {
                     code: "maskd_detect_timeout",
                     message: "detection exceeded the per-window progress budget".into(),
@@ -635,6 +908,24 @@ fn tag_of_alias(alias: &str, placeholder: &PlaceholderConfig) -> Option<String> 
         return None;
     }
     Some(tag.to_string())
+}
+
+fn build_pipeline(
+    dict: &Arc<DictionaryDetector>,
+    backend: Option<Arc<dyn AsyncDetectorBackend>>,
+    limits: &LimitsConfig,
+    cache: &maskd_core::CacheConfig,
+    cache_key: [u8; 32],
+) -> Arc<DetectionPipeline> {
+    Arc::new(
+        DetectionPipeline::with_cache_config(
+            Arc::clone(dict),
+            backend,
+            cache.unit_cache_bytes.min(128 * 1024 * 1024),
+            cache_key,
+        )
+        .with_limits(limits.max_decoded_text_bytes, limits.max_detected_spans),
+    )
 }
 
 fn reload_dictionary(dict: &DictionaryDetector, policy: &PolicyConfig) {

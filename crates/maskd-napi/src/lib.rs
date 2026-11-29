@@ -23,9 +23,12 @@ use napi::{Env, Task};
 use napi_derive::napi;
 use tokio::runtime::Runtime;
 
-use maskd_core::{EntityCategory, PolicyConfig, ProtocolKind, ToolArgsRestoreMode};
+use maskd_core::{EntityCategory, InferenceConfig, PolicyConfig, ProtocolKind, ToolArgsRestoreMode};
 use maskd_engine::protocol::{is_gemini_json_array_stream, parse_protocol, protocol_name};
-use maskd_engine::{EngineConfig, EngineError, EngineRestorer, MaskEngine};
+use maskd_engine::{
+    EngineConfig, EngineError, EngineRestorer, MaskEngine, ModelReadiness, OpfStatus,
+    inspect_model_dir,
+};
 
 /// One shared runtime for every engine instance in this process.
 fn runtime() -> &'static Runtime {
@@ -93,6 +96,10 @@ pub struct EngineOpenOptions {
     pub session_idle_ttl_secs: Option<u32>,
     /// Absolute session TTL in seconds; defaults to maskd's 7d.
     pub session_abs_ttl_secs: Option<u32>,
+    /// Neural detector (OPF) configuration as JSON: `enabled`, `workerBin`,
+    /// `modelDir`, `ggufFilename`, `device`, worker counts, window settings.
+    /// Omitted fields keep maskd's defaults, and `enabled` defaults to false.
+    pub inference_json: Option<String>,
 }
 
 /// Masked request body plus the token that restores its response.
@@ -136,6 +143,20 @@ pub struct Stats {
     pub p50_mask_us: f64,
     pub p95_mask_us: f64,
     pub categories: HashMap<String, u32>,
+    /// Whether the host configured neural detection.
+    pub opf_enabled: bool,
+    /// Neural detector state: `disabled`, `starting`, `ready`, `degraded`, ...
+    pub opf_state: String,
+    /// Tokens the neural detector classified.
+    pub opf_tokens: f64,
+    /// Tokens sent to the model after window/cache deduplication.
+    pub opf_forward_tokens: f64,
+    /// Window-cache hits.
+    pub opf_cache_hits: f64,
+    /// Detector failures (load, health probe, or per-request).
+    pub opf_errors: f64,
+    /// Worker respawns observed by the pool.
+    pub opf_respawns: f64,
 }
 
 /// The in-process engine handle.
@@ -185,6 +206,9 @@ impl MaskdEngine {
             }
             if let Some(ttl) = options.session_abs_ttl_secs {
                 config.session_abs_ttl_secs = ttl as u64;
+            }
+            if let Some(json) = options.inference_json {
+                config.inference = parse_inference(&json)?;
             }
             let engine = runtime()
                 .block_on(MaskEngine::open(config))
@@ -315,7 +339,55 @@ impl MaskdEngine {
                 .into_iter()
                 .map(|(key, value)| (key, value.min(u32::MAX as u64) as u32))
                 .collect(),
+            opf_enabled: snapshot.opf_enabled,
+            opf_state: snapshot.opf_state,
+            opf_tokens: snapshot.opf_tokens as f64,
+            opf_forward_tokens: snapshot.opf_forward_tokens as f64,
+            opf_cache_hits: snapshot.opf_cache_hits as f64,
+            opf_errors: snapshot.opf_errors as f64,
+            opf_respawns: snapshot.opf_respawns as f64,
         }
+    }
+
+    /// Neural detector status as JSON (`state`, `reason`, paths, worker counts).
+    #[napi]
+    pub fn opf_status(&self) -> napi::Result<String> {
+        protect(|| {
+            serde_json::to_string(&self.inner.opf_status())
+                .map_err(|error| napi::Error::from_reason(format!("maskd_napi: {error}")))
+        })
+    }
+
+    /// Whether this platform can host the isolated OPF worker at all.
+    #[napi]
+    pub fn opf_supported(&self) -> bool {
+        maskd_engine::opf_supported()
+    }
+
+    /// Probe the worker pool and return the settled status as JSON.
+    #[napi]
+    pub fn refresh_opf_health(&self) -> napi::Result<AsyncTask<OpfHealthTask>> {
+        self.ensure_open()?;
+        Ok(AsyncTask::new(OpfHealthTask {
+            engine: Arc::clone(&self.inner),
+        }))
+    }
+
+    /// Replace the neural detector configuration and rebuild the pipeline.
+    ///
+    /// Worker startup and model loading happen off the JavaScript thread; the
+    /// resolved status is returned as JSON.
+    #[napi]
+    pub fn configure_inference(
+        &self,
+        inference_json: String,
+    ) -> napi::Result<AsyncTask<ConfigureInferenceTask>> {
+        self.ensure_open()?;
+        let inference = parse_inference(&inference_json)?;
+        Ok(AsyncTask::new(ConfigureInferenceTask {
+            engine: Arc::clone(&self.inner),
+            inference,
+        }))
     }
 
     /// Mark the handle closed; later calls throw.
@@ -424,8 +496,94 @@ pub fn protocols() -> Vec<String> {
     .collect()
 }
 
-fn parse_policy(json: &str) -> napi::Result<PolicyConfig> {
+/// Parse a partial neural-detector configuration; omitted fields keep maskd defaults.
+fn parse_inference(json: &str) -> napi::Result<InferenceConfig> {
     let trimmed = json.trim();
+    if trimmed.is_empty() {
+        return Ok(InferenceConfig::default());
+    }
+    serde_json::from_str(trimmed).map_err(|error| {
+        napi::Error::from_reason(format!("maskd_napi: invalid inference JSON: {error}"))
+    })
+}
+
+/// Inspect a model directory and report readiness as JSON.
+#[napi]
+pub fn inspect_model(model_dir: String, gguf_filename: String) -> String {
+    let readiness: ModelReadiness = inspect_model_dir(model_dir.as_ref(), &gguf_filename);
+    serde_json::to_string(&readiness).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Default neural-detector JSON, so a host can show the effective configuration.
+#[napi]
+pub fn default_inference_json() -> String {
+    serde_json::to_string(&InferenceConfig::default()).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Whether this build can host the isolated OPF worker (Unix only upstream).
+#[napi]
+pub fn opf_supported_platform() -> bool {
+    maskd_engine::opf_supported()
+}
+
+pub struct OpfHealthTask {
+    engine: Arc<MaskEngine>,
+}
+
+impl Task for OpfHealthTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let engine = Arc::clone(&self.engine);
+        protect(|| {
+            let status: OpfStatus = runtime()
+                .block_on(engine.refresh_opf_health());
+            serde_json::to_string(&status)
+                .map_err(|error| napi::Error::from_reason(format!("maskd_napi: {error}")))
+        })
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+pub struct ConfigureInferenceTask {
+    engine: Arc<MaskEngine>,
+    inference: InferenceConfig,
+}
+
+impl Task for ConfigureInferenceTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let engine = Arc::clone(&self.engine);
+        let inference = self.inference.clone();
+        protect(|| {
+            let status = runtime()
+                .block_on(async move {
+                    tokio::task::spawn_blocking(move || engine.configure_inference(inference))
+                        .await
+                        .map_err(|error| {
+                            napi::Error::from_reason(format!(
+                                "maskd_napi: configuration task failed: {error}"
+                            ))
+                        })?
+                        .map_err(js_error)
+                })?;
+            serde_json::to_string(&status)
+                .map_err(|error| napi::Error::from_reason(format!("maskd_napi: {error}")))
+        })
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+fn parse_policy(json: &str) -> napi::Result<PolicyConfig> {    let trimmed = json.trim();
     if trimmed.is_empty() {
         return Ok(PolicyConfig::default());
     }

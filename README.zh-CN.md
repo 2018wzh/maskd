@@ -191,8 +191,11 @@ cargo build --release --bin maskd
 
 如果宿主自己产生模型请求（例如 Electron 编程助手、SDK 桥接层），可以把同一套引擎直接跑在宿主
 进程里，而不必把 base URL 指向代理。`maskd-napi` 插件通过 `maskd-engine` 暴露 `maskBody` /
-`openRestorer` / `restoreBody`：脱敏与流式还原都不需要端口、子进程或管理控制台。仅运行确定性规则，
-神经模型仍需独立的 worker 进程。详见 [docs/napi-integration.md](docs/napi-integration.md)。
+`openRestorer` / `restoreBody`：脱敏与流式还原都不需要端口、子进程或管理控制台。神经检测同样可用：
+引擎驱动与代理相同的隔离 `opf-worker`，把就绪状态（`missing_model`、`missing_worker`、
+`starting`、`ready`、`unsupported_platform`）如实上报而不是让整个引擎失败，在 worker 就绪前
+保持规则检测。worker 本身仅支持 POSIX，因此原生 Windows 上为纯规则模式。详见
+[docs/napi-integration.md](docs/napi-integration.md)。
 
 ### 客户端配置示例
 
