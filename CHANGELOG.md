@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
+### Fixed
+- **Worker build scripts on CI**: `scripts/build-opf-worker.ps1` now finds the GGML runtime wherever CMake placed it (a FetchContent build and a pre-cloned checkout differ), and `scripts/build-opf-worker.sh` accepts `OPF_ARCH` so a macOS runner can cross-build the worker for Intel. Needed to ship the worker from another repository's release pipeline.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

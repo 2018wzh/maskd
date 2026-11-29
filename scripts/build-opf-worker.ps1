@@ -96,12 +96,21 @@ if (-not (Test-Path $exe)) { throw "opf-worker.exe not found at $exe" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 Copy-Item $exe $OutDir -Force
 
-# The GGML backends are shared libraries next to the library build.
-$ggmlBin = Join-Path $Checkout 'build-win\bin'
-if (Test-Path $ggmlBin) {
-  Get-ChildItem $ggmlBin -Filter '*.dll' | Copy-Item -Destination $OutDir -Force
+# The GGML backends are shared libraries; their bin directory differs between a
+# FetchContent build and a pre-cloned checkout, so search both trees.
+$runtime = @()
+foreach ($root in @($BuildDir, $Checkout)) {
+  if (-not (Test-Path $root)) { continue }
+  $runtime += Get-ChildItem $root -Recurse -Filter 'ggml*.dll' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notlike '*CMakeFiles*' }
+}
+$runtime = $runtime | Sort-Object FullName -Unique
+if ($runtime.Count -eq 0) {
+  Write-Warning 'no GGML runtime found next to the worker; it will fail to load'
 } else {
-  Write-Warning "no GGML runtime found at $ggmlBin; the worker will fail to load"
+  foreach ($dll in $runtime) {
+    Copy-Item $dll.FullName (Join-Path $OutDir $dll.Name) -Force
+  }
 }
 
 Write-Host "opf-worker installed to $OutDir"

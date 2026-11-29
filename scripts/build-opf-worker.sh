@@ -13,8 +13,13 @@ out_dir="${1:-$(cd "$(dirname "$0")/.." && pwd)/build/opf-worker}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 build_dir="$root/worker/opf-worker/build"
 
+extra=()
+if [[ -n "${OPF_ARCH:-}" ]]; then
+  extra+=("-DCMAKE_OSX_ARCHITECTURES=$OPF_ARCH")
+fi
+
 cmake -B "$build_dir" -S "$root/worker/opf-worker" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DOPF_PORTABLE=ON
+  -DCMAKE_BUILD_TYPE=Release -DOPF_PORTABLE=ON "${extra[@]}"
 cmake --build "$build_dir" --target opf-worker
 
 mkdir -p "$out_dir"
