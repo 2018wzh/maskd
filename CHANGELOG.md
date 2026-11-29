@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-11-29
+
+### Fixed
+- **`scripts/build-opf-worker.ps1` was corrupt**: a string replacement in the previous change swallowed the end of the MSVC patch line and duplicated the tail of the file, so PowerShell refused to parse it. Rebuilt and re-checked with the PowerShell parser.
+
 ## [0.5.2] - 2026-11-29
 
 ### Fixed
