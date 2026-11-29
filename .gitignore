@@ -17,3 +17,5 @@ certs/
 /crates/maskd-admin-api/dist/*.wasm
 /crates/maskd-admin-api/dist/*.js
 *.node
+/worker/opf-worker/build-win
+/worker/opf-worker/build-*

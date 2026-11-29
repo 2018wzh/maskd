@@ -1,56 +1,30 @@
+//! Process-isolated OPF worker: loads the privacy-filter GGUF once, then answers
+//! fixed 32-byte control frames by writing 33-class log-probabilities straight
+//! into the shared window slot.
+//!
+//! The transport is platform-abstracted (see `platform.hpp`): POSIX shared
+//! memory plus a Unix domain socket, or Windows named shared memory plus a named
+//! pipe. The frame layout and the slot layout are identical on both, so the
+//! Rust supervisor is the same scheduler either way.
+
 #include "pf.h"
+#include "platform.hpp"
 #include "shm_protocol.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <fcntl.h>
 #include <string>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 namespace {
 
-static bool read_exact(int fd, void *buf, size_t n) {
-    auto *p = static_cast<uint8_t *>(buf);
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = ::read(fd, p + got, n - got);
-        if (r == 0) return false;
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        got += static_cast<size_t>(r);
-    }
-    return true;
-}
-
-static bool write_exact(int fd, const void *buf, size_t n) {
-    const auto *p = static_cast<const uint8_t *>(buf);
-    size_t sent = 0;
-    while (sent < n) {
-        ssize_t w = ::write(fd, p + sent, n - sent);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            return false;
-        }
-        sent += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-// Numerically stable per-token log_softmax over 33 BIOES classes directly into SHM slot.
-static bool compute_log_softmax_to_shm(const float *logits, float *out_logprobs, uint32_t n_tokens) noexcept {
+// Numerically stable per-token log_softmax over 33 BIOES classes directly into the slot.
+bool compute_log_softmax_to_shm(const float *logits, float *out_logprobs, uint32_t n_tokens) noexcept {
     constexpr uint32_t K = maskd_opf::NUM_OPF_CLASSES;
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const float *row = logits + static_cast<size_t>(t) * K;
@@ -77,10 +51,12 @@ static bool compute_log_softmax_to_shm(const float *logits, float *out_logprobs,
 } // namespace
 
 int main(int argc, char **argv) {
+#if !defined(_WIN32)
     std::signal(SIGPIPE, SIG_IGN);
+#endif
 
-    std::string uds_path;
-    std::string shm_path;
+    std::string socket_name;
+    std::string shm_name;
     std::string model_path;
     std::string device = "cpu";
     int n_threads = 4;
@@ -89,35 +65,40 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = argv[i];
         std::string v = argv[i + 1];
-        if (k == "--socket") uds_path = v;
-        else if (k == "--shm") shm_path = v;
+        if (k == "--socket") socket_name = v;
+        else if (k == "--shm") shm_name = v;
         else if (k == "--model") model_path = v;
         else if (k == "--device") device = v;
         else if (k == "--threads") n_threads = std::atoi(v.c_str());
         else if (k == "--gen") worker_gen = std::strtoull(v.c_str(), nullptr, 10);
     }
 
-    if (uds_path.empty() || shm_path.empty() || model_path.empty()) {
-        std::fprintf(stderr, "Usage: opf-worker --socket <path> --shm <path> --model <gguf> [--device cpu|cuda|gpu] [--threads N] [--gen G]\n");
+    if (socket_name.empty() || shm_name.empty() || model_path.empty()) {
+        std::fprintf(stderr, "Usage: opf-worker --socket <name> --shm <name> --model <gguf> "
+                             "[--device cpu|cuda|gpu] [--threads N] [--gen G]\n");
         return 2;
     }
 
-    int shm_fd = ::open(shm_path.c_str(), O_RDWR);
-    if (shm_fd < 0) {
-        std::perror("open shm");
+    maskd_opf::platform::Shm shm;
+    maskd_opf::platform::Server server;
+    pf_ctx *ctx = nullptr;
+    auto cleanup = [&]() {
+        if (ctx != nullptr) {
+            pf_free(ctx);
+            ctx = nullptr;
+        }
+        maskd_opf::platform::server_close(server);
+        maskd_opf::platform::shm_close(shm);
+    };
+
+    std::string err;
+    if (!maskd_opf::platform::shm_attach(shm_name, shm, err)) {
+        std::fprintf(stderr, "opf-worker: %s\n", err.c_str());
         return 3;
     }
+    auto *slot = shm.slot;
 
-    void *shm_ptr = ::mmap(nullptr, sizeof(maskd_opf::ShmWindowSlot), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-    ::close(shm_fd);
-    if (shm_ptr == MAP_FAILED) {
-        std::perror("mmap shm");
-        return 4;
-    }
-    auto *slot = static_cast<maskd_opf::ShmWindowSlot *>(shm_ptr);
-
-    // Load GGML privacy-filter context inside strict noexcept boundary.
-    pf_ctx *ctx = nullptr;
+    // Load the GGML privacy-filter context inside a strict noexcept boundary.
     try {
         ctx = pf_load(model_path.c_str(), device.c_str(), n_threads);
         if (ctx && pf_last_error(ctx) != nullptr && device == "gpu") {
@@ -127,63 +108,42 @@ int main(int argc, char **argv) {
         }
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "pf_load exception: %s\n", ex.what());
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
+        cleanup();
         return 5;
     } catch (...) {
         std::fprintf(stderr, "pf_load unknown exception\n");
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
+        cleanup();
         return 5;
     }
 
     if (!ctx || pf_last_error(ctx) != nullptr) {
         std::fprintf(stderr, "pf_load failed: %s\n", ctx ? pf_last_error(ctx) : "null ctx");
-        if (ctx) pf_free(ctx);
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
+        cleanup();
         return 6;
     }
 
-    // Bind Unix Domain Socket server
-    ::unlink(uds_path.c_str());
-    int srv_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv_fd < 0) {
-        std::perror("socket");
-        pf_free(ctx);
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
-        return 7;
-    }
-
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (uds_path.size() >= sizeof(addr.sun_path)) {
-        std::fprintf(stderr, "uds_path too long\n");
-        ::close(srv_fd);
-        pf_free(ctx);
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
-        return 8;
-    }
-    std::strncpy(addr.sun_path, uds_path.c_str(), sizeof(addr.sun_path) - 1);
-    if (::bind(srv_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(srv_fd, 8) != 0) {
-        std::perror("bind/listen uds");
-        ::close(srv_fd);
-        pf_free(ctx);
-        ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
+    if (!maskd_opf::platform::server_listen(socket_name, server, err)) {
+        std::fprintf(stderr, "opf-worker: %s\n", err.c_str());
+        cleanup();
         return 9;
     }
 
-    // Signal readiness to parent via stdout line
+    // Signal readiness to the parent: the endpoint exists and the model is loaded.
     std::fprintf(stdout, "READY gen=%llu\n", static_cast<unsigned long long>(worker_gen));
     std::fflush(stdout);
 
     int exit_code = 0;
-    while (true) {
-        int cli_fd = ::accept(srv_fd, nullptr, nullptr);
-        if (cli_fd < 0) {
-            if (errno == EINTR) continue;
+    bool running = true;
+    while (running) {
+        maskd_opf::platform::Channel channel;
+        if (!maskd_opf::platform::server_accept(server, channel, err)) {
+            std::fprintf(stderr, "opf-worker: %s\n", err.c_str());
+            exit_code = 7;
             break;
         }
 
         maskd_opf::UdsControlFrame req{};
-        while (read_exact(cli_fd, &req, sizeof(req))) {
+        while (maskd_opf::platform::read_exact(channel, &req, sizeof(req))) {
             std::atomic_thread_fence(std::memory_order_acquire);
 
             maskd_opf::UdsControlFrame resp{};
@@ -200,7 +160,7 @@ int main(int argc, char **argv) {
                 slot->abi_version != maskd_opf::SHM_ABI_VERSION) {
                 resp.status = static_cast<uint32_t>(maskd_opf::Status::InvalidHeader);
                 slot->status = resp.status;
-                write_exact(cli_fd, &resp, sizeof(resp));
+                maskd_opf::platform::write_exact(channel, &resp, sizeof(resp));
                 continue;
             }
 
@@ -221,11 +181,11 @@ int main(int argc, char **argv) {
                 resp.status = static_cast<uint32_t>(maskd_opf::Status::InferenceError);
                 slot->status = resp.status;
                 std::atomic_thread_fence(std::memory_order_release);
-                write_exact(cli_fd, &resp, sizeof(resp));
-                // Exit cleanly so supervisor restarts fresh worker on GGML error
+                maskd_opf::platform::write_exact(channel, &resp, sizeof(resp));
+                // Exit so the supervisor restarts a fresh worker on GGML errors.
                 exit_code = 10;
-                ::close(cli_fd);
-                goto shutdown;
+                running = false;
+                break;
             }
 
             bool ok = compute_log_softmax_to_shm(raw_logits, slot->logprobs, req.n_tokens);
@@ -235,10 +195,10 @@ int main(int argc, char **argv) {
                 resp.status = static_cast<uint32_t>(maskd_opf::Status::NonFiniteOutput);
                 slot->status = resp.status;
                 std::atomic_thread_fence(std::memory_order_release);
-                write_exact(cli_fd, &resp, sizeof(resp));
+                maskd_opf::platform::write_exact(channel, &resp, sizeof(resp));
                 exit_code = 11;
-                ::close(cli_fd);
-                goto shutdown;
+                running = false;
+                break;
             }
 
             slot->n_tokens = req.n_tokens;
@@ -247,17 +207,13 @@ int main(int argc, char **argv) {
             std::atomic_thread_fence(std::memory_order_release);
 
             resp.status = static_cast<uint32_t>(maskd_opf::Status::Ok);
-            if (!write_exact(cli_fd, &resp, sizeof(resp))) {
+            if (!maskd_opf::platform::write_exact(channel, &resp, sizeof(resp))) {
                 break;
             }
         }
-        ::close(cli_fd);
+        maskd_opf::platform::channel_close(channel);
     }
 
-shutdown:
-    ::close(srv_fd);
-    ::unlink(uds_path.c_str());
-    pf_free(ctx);
-    ::munmap(shm_ptr, sizeof(maskd_opf::ShmWindowSlot));
+    cleanup();
     return exit_code;
 }

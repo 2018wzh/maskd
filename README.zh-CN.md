@@ -51,7 +51,7 @@
   - 高熵密钥扫描（`maskd-detect-secrets`）：Aho-Corasick + DFA + 香农熵检测 API Key、JWT、PEM 私钥等凭据。
   - 企业自定义词典（`maskd-detect-dict`）：基于 `daachorse` 与 `ArcSwap` 实现无锁实时热更新。
 - **可选进程隔离 OPF 神经隐私模型（`opf-worker`）**：
-  - 封装 [`localai-org/privacy-filter.cpp`](https://github.com/localai-org/privacy-filter.cpp)（`Q8_0` / `F16` GGUF）于独立 C++17 进程中，经 Unix Domain Sockets + POSIX `/dev/shm` 环形缓冲通信，异常崩溃自动拉起。
+  - 封装 [`localai-org/privacy-filter.cpp`](https://github.com/localai-org/privacy-filter.cpp)（`Q8_0` / `F16` GGUF）于独立 C++17 进程中，经 32 字节控制帧加一块零拷贝共享窗口缓冲通信（Linux/macOS/WSL2 用 Unix domain socket + POSIX `/dev/shm`，Windows 用命名管道 + 命名共享内存），异常崩溃自动拉起。
   - 两级 `moka` 缓存（`UnitCache` + `f16` `WindowCache`）、`O(K)` 代数 Viterbi 解码，支持 CPU AVX2 与 NVIDIA CUDA（`sm_61` / `sm_89`）加速。
 
 ### 密文库、管理控制台与原生桌面端
@@ -105,7 +105,7 @@ $env:MASKD_ADMIN_BOOTSTRAP = "dev-admin-password"
 
 > **桌面端免认证直连**：启动本机 `maskd local` 后，直接打开对应的桌面端应用（`maskd-desktop`）即可免登录直连 `http://127.0.0.1:8788`；通过浏览器访问 `http://127.0.0.1:8788` 时使用账号 `admin` 与 `MASKD_ADMIN_BOOTSTRAP` 密码登录。
 >
-> **平台支持说明**：确定性规则、全 5 种 LLM 协议、AES-256-GCM 密文库、SQLite/PostgreSQL、TLS、内置 Web 控制台与原生桌面端均在 Linux、macOS、Windows 原生运行；进程隔离 C++ `opf-worker` 支持 Linux（`/dev/shm` + UDS）、macOS（`$TMPDIR` + UDS）及 Windows WSL2/Docker。
+> **平台支持说明**：确定性规则、全 5 种 LLM 协议、AES-256-GCM 密文库、SQLite/PostgreSQL、TLS、内置 Web 控制台与原生桌面端均在 Linux、macOS、Windows 原生运行；进程隔离 C++ `opf-worker` 支持 Linux（`/dev/shm` + UDS）、macOS（`$TMPDIR` + UDS）与原生 Windows（命名共享内存 + 命名管道）。
 
 ### 方式二：Docker 与 Docker Compose
 

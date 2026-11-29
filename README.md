@@ -51,7 +51,7 @@
   - Secret scanner (`maskd-detect-secrets`): Aho-Corasick + DFA + Shannon entropy detection for API keys, tokens, and private keys.
   - Enterprise dictionary (`maskd-detect-dict`): hot-reloadable `daachorse` multi-pattern matcher via `ArcSwap`.
 - **Optional Process-Isolated OPF ML Worker (`opf-worker`)**:
-  - Wraps [`localai-org/privacy-filter.cpp`](https://github.com/localai-org/privacy-filter.cpp) (`Q8_0` / `F16` GGUF) in an isolated C++17 worker communicating over Unix Domain Sockets + POSIX `/dev/shm` ring buffers with automatic crash respawn.
+  - Wraps [`localai-org/privacy-filter.cpp`](https://github.com/localai-org/privacy-filter.cpp) (`Q8_0` / `F16` GGUF) in an isolated C++17 worker communicating over a 32-byte control channel plus one zero-copy shared window buffer (Unix domain socket + POSIX `/dev/shm` on Linux/macOS/WSL2, named pipe + named shared memory on Windows) with automatic crash respawn.
   - Two-tier `moka` caching (`UnitCache` + `f16` `WindowCache`), algebraic `O(K)` Viterbi decoding, and CPU AVX2 or NVIDIA CUDA (`sm_61` / `sm_89`) acceleration.
 
 ### Vault, Security & Operations
@@ -103,7 +103,7 @@ $env:MASKD_ADMIN_BOOTSTRAP = "dev-admin-password"
 
 > **Desktop direct access:** Launch `maskd-desktop` after starting local `maskd local` to manage `http://127.0.0.1:8788` directly without logging in. Browser access (`http://127.0.0.1:8788`) uses `admin` + `MASKD_ADMIN_BOOTSTRAP`.
 >
-> **Platform note:** Deterministic rules, all 5 LLM protocols, AES-256-GCM Vault, SQLite/PostgreSQL, TLS, the embedded Admin Console, and the native Desktop App run natively on Linux, macOS, and Windows. The process-isolated C++ `opf-worker` is supported on Linux (`/dev/shm` + UDS), macOS (`$TMPDIR` + UDS), and Windows via WSL2/Docker.
+> **Platform note:** Deterministic rules, all 5 LLM protocols, AES-256-GCM Vault, SQLite/PostgreSQL, TLS, the embedded Admin Console, and the native Desktop App run natively on Linux, macOS, and Windows. The process-isolated C++ `opf-worker` is supported on Linux (`/dev/shm` + UDS), macOS (`$TMPDIR` + UDS), and native Windows (named shared memory + named pipe).
 
 ### Option 2: Docker & Docker Compose
 
@@ -192,9 +192,11 @@ run the same engine inside its own process instead of pointing a base URL at the
 `maskd-napi` addon exposes `maskBody` / `openRestorer` / `restoreBody` over `maskd-engine`, so
 request masking and streaming restoration need no port, no child process, and no admin console.
 The neural detector is available too: the engine drives the same isolated `opf-worker`, reports
-readiness (`missing_model`, `missing_worker`, `starting`, `ready`, `unsupported_platform`) instead
-of failing, and keeps detection rules-only until it can start. The worker itself is POSIX-only, so
-native Windows runs rules-only. See [docs/napi-integration.md](docs/napi-integration.md).
+readiness (`missing_model`, `missing_worker`, `starting`, `ready`) instead of failing, and keeps
+detection rules-only until it can start. The worker speaks POSIX shared memory plus a Unix socket
+on Linux/macOS/WSL2 and named shared memory plus a named pipe on Windows; build it with
+`scripts/build-opf-worker.ps1` (Windows) or `scripts/build-opf-worker.sh`. See
+[docs/napi-integration.md](docs/napi-integration.md).
 
 ### Client Configuration Snippets
 

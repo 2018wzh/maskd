@@ -113,6 +113,13 @@ pub struct EngineConfig {
     pub cache: maskd_core::CacheConfig,
     /// Tenant key for detector caches. All-zero derives one from the subject.
     pub cache_key: [u8; 32],
+    /// Scanned bytes above which one request skips the neural detector.
+    ///
+    /// The worker sustains roughly 2.3k forwarded tokens per second, so a first
+    /// scan of a multi-megabyte conversation body costs minutes. Requests above
+    /// this budget are masked by the deterministic rules only, and the skip is
+    /// counted; `0` disables the budget.
+    pub opf_max_scan_bytes: usize,
 }
 
 impl EngineConfig {
@@ -133,6 +140,7 @@ impl EngineConfig {
             inference: base.inference.clone(),
             cache: base.cache.clone(),
             cache_key: [0u8; 32],
+            opf_max_scan_bytes: 131_072,
         }
     }
 
@@ -194,6 +202,8 @@ pub struct MaskEngine {
     store: MaskdStore,
     vault: Arc<VaultService>,
     pipeline: std::sync::RwLock<Arc<DetectionPipeline>>,
+    /// Detection without a neural backend, used when a request exceeds the OPF budget.
+    rules_pipeline: Arc<DetectionPipeline>,
     dict: Arc<DictionaryDetector>,
     policy: std::sync::RwLock<PolicyConfig>,
     inference: std::sync::RwLock<InferenceConfig>,
@@ -301,6 +311,8 @@ impl MaskEngine {
         reload_dictionary(&dict, &policy);
 
         let backend = runtime.as_ref().map(|runtime| Arc::clone(&runtime.backend));
+        let rules_pipeline =
+            build_pipeline(&dict, None, &config.limits, &config.cache, cache_key);
         let pipeline = build_pipeline(&dict, backend, &config.limits, &config.cache, cache_key);
 
         let engine = Self {
@@ -310,6 +322,7 @@ impl MaskEngine {
             store,
             vault,
             pipeline: std::sync::RwLock::new(pipeline),
+            rules_pipeline,
             dict,
             opf: std::sync::RwLock::new(runtime),
             opf_status: Arc::new(std::sync::RwLock::new(status)),
@@ -726,14 +739,39 @@ impl MaskEngine {
         if units.is_empty() {
             return Ok(Default::default());
         }
-        let pipeline = self.pipeline_handle()?;
         let scanned: u64 = units.iter().map(|unit| unit.text.len() as u64).sum();
+        let opf_loaded = self
+            .opf
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let budget = self.config.opf_max_scan_bytes;
+        let over_budget = budget > 0 && scanned > budget as u64;
+        // A body past the budget keeps rules coverage without paying a multi-minute
+        // first scan; the skip is counted so the host can surface it.
+        let (pipeline, policy) = match opf_loaded {
+            true if !over_budget => (self.pipeline_handle()?, std::borrow::Cow::Borrowed(policy)),
+            true => {
+                self.stats.record_opf_skipped();
+                // The policy gate requires a backend; this request deliberately has none.
+                let mut rules_only = policy.clone();
+                rules_only.enable_opf = false;
+                (
+                    Arc::clone(&self.rules_pipeline),
+                    std::borrow::Cow::Owned(rules_only),
+                )
+            }
+            false => (
+                Arc::clone(&self.rules_pipeline),
+                std::borrow::Cow::Borrowed(policy),
+            ),
+        };
         let isolation_domain = format!("{}:{}", session.subject_id, session.session_id);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let future = pipeline.detect_all_with_budget(
             &isolation_domain,
             units,
-            policy,
+            &policy,
             deadline,
             None,
         );

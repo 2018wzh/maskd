@@ -24,14 +24,18 @@ pub const REQUIRED_MODEL_FILES: [&str; 2] = ["config.json", "tokenizer.json"];
 pub const OPTIONAL_MODEL_FILES: [&str; 1] = ["viterbi_calibration.json"];
 
 /// Whether this build can host the isolated OPF worker at all.
+///
+/// Unix uses POSIX shared memory plus a Unix domain socket; Windows uses named
+/// shared memory plus a named pipe (`maskd-detect-opf::shm_client`).
 pub fn supported() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, windows))
 }
 
 /// Explanation shown when the platform cannot run the worker.
 pub fn unsupported_reason() -> String {
-    "the process-isolated OPF worker requires Unix shared memory and a Unix domain socket \
-     (Linux, macOS, or WSL2); maskd itself refuses neural detection on native Windows"
+    "the isolated OPF worker needs a shared-memory transport, which this target provides \
+     neither through POSIX shared memory nor through Win32 named shared memory; run maskd on \
+     Linux, macOS, WSL2, or Windows"
         .to_string()
 }
 
@@ -324,7 +328,7 @@ mod tests {
             assert_eq!(status.state, "missing_model");
         } else {
             assert_eq!(status.state, "unsupported_platform");
-            assert!(status.reason.unwrap().contains("native Windows"));
+            assert!(status.reason.unwrap().contains("shared-memory"));
         }
     }
 

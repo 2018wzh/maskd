@@ -27,6 +27,9 @@ use tokio::time::Instant;
 /// Marks the text the mock backend claims as a person.
 const MARKER: &str = "Zeta-998877";
 
+/// A phone number the deterministic rules always catch.
+const PHONE: &str = "+86 138 0013 8000";
+
 struct MarkerBackend {
     calls: AtomicU64,
 }
@@ -149,8 +152,41 @@ async fn injected_backend_reports_starting_until_probed() {
     assert_eq!(probed.state, "ready");
 }
 
+#[tokio::test]
+async fn oversized_bodies_keep_rules_but_skip_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = EngineConfig::new(dir.path());
+    config.inference.enabled = true;
+    // One byte of budget: every body is "too large" for the model.
+    config.opf_max_scan_bytes = 1;
+    let backend = Arc::new(MarkerBackend {
+        calls: AtomicU64::new(0),
+    });
+    let engine = MaskEngine::open_with_opf_backend(config, backend.clone())
+        .await
+        .expect("engine opens");
+
+    let masked = engine
+        .mask_body(
+            maskd_core::ProtocolKind::OpenAiChat,
+            &chat_request(&format!("Client {MARKER} can be reached at {PHONE}")),
+            "session-budget",
+            false,
+        )
+        .await
+        .expect("masking succeeds");
+
+    let text = String::from_utf8(masked.body.clone()).unwrap();
+    assert!(text.contains(MARKER), "the model must not run past the budget: {text}");
+    assert!(text.contains("__MASKD_PHONE_"), "rules still apply: {text}");
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
+    let stats = engine.stats();
+    assert_eq!(stats.opf_skipped, 1);
+    assert_eq!(stats.opf_tokens, 0);
+}
+
 /// Real worker end-to-end; requires a built `opf-worker` and downloaded model.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 #[ignore = "requires MASKD_OPF_WORKER and MASKD_OPF_MODEL_DIR"]
 async fn real_opf_worker_detects_a_person() {

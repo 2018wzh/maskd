@@ -111,7 +111,7 @@ JSON.parse(engine.opfStatus())   // { state, reason, device, workers, model_dir,
 | `degraded` | loaded but unhealthy (worker died, probe timed out) | show the reason; the pool respawns on demand |
 | `missing_model` | required files absent; `missing` lists them | offer a model download |
 | `missing_worker` | `worker_bin` not found | point the user at the build script |
-| `unsupported_platform` | native Windows: see below | explain the platform limit |
+| `unsupported_platform` | no shared-memory transport on this target | explain the platform limit |
 | `failed` | load error, message verbatim | surface it |
 
 Two rules make this safe for a long-lived host:
@@ -136,17 +136,24 @@ from the pinned revisions listed in `crates/maskd-cli` (or in the DSH plugin's
 `model.js`), then check readiness with `inspectModel(dir, ggufFilename)` — it reports
 present/missing names and byte counts without loading the tokenizer.
 
-### Why Windows cannot run the worker
+### Platform transports
 
-The worker uses POSIX shared memory (`shm_open`/`mmap`) and a Unix domain socket for its
-control channel; `maskd-detect-opf` ships a `#[cfg(not(unix))]` stub that refuses to
-start on native Windows with `maskd_opf_unsupported_platform`. That is a property of the
-upstream design, not of this addon: build and run on Linux, macOS, or WSL2.
+The worker's wire protocol is identical everywhere: a fixed-size shared window slot plus
+32-byte control frames over a byte stream. Only the primitives differ, and both sides are
+abstracted (`worker/opf-worker/src/platform.hpp`, `crates/maskd-detect-opf/src/shm_client.rs`):
 
-The `pf` library itself does build with MSVC — `privacy-filter.cpp` needs two one-line
-fixes (it passes `-Wextra` to the compiler unconditionally and does not define
-`_USE_MATH_DEFINES`), after which `cmake -G Ninja` produces `pf.lib`. A Windows worker
-would still need a port of the shared-memory and socket layer on both sides.
+| Platform | Window buffer | Control channel |
+|---|---|---|
+| Linux, macOS, WSL2 | POSIX shared memory (`/dev/shm`, `$TMPDIR`) | Unix domain socket |
+| Windows | named shared memory (`Local\maskd_opf_*`) | named pipe (`\\.\pipe\maskd_opf_*`) |
+
+The Windows worker is `opf-worker.exe` plus the GGML runtime DLLs. Build it with
+`scripts/build-opf-worker.ps1`; on Linux/macOS use `scripts/build-opf-worker.sh`. The MSVC
+build of `privacy-filter.cpp` needs two fixes, applied by the script and recorded in
+`worker/opf-worker/patches/msvc-cmake.patch`.
+
+`opfStatus()` reports `unsupported_platform` only for targets that have neither transport
+(no current desktop target).
 
 ## Limits
 

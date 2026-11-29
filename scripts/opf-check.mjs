@@ -15,6 +15,11 @@ import { join } from 'node:path'
 const require = createRequire(import.meta.url)
 const addon = require('../crates/maskd-napi/target/release/maskd_napi.win32-x64.node')
 
+/** Platforms the engine reports a usable shared-memory transport for. */
+function maskdSupportsOpf() {
+  return process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
+}
+
 const check = (name, body) => {
   try {
     body()
@@ -70,11 +75,12 @@ try {
 
   const status = JSON.parse(engine.opfStatus())
   check('enabled engine explains why OPF is unavailable', () => {
-    const expected = process.platform === 'win32' ? 'unsupported_platform' : 'missing_model'
-    assert.equal(status.state, expected, JSON.stringify(status))
+    // Every supported target has a transport now, so an empty model directory is
+    // the reason, not the platform.
+    assert.equal(status.state, maskdSupportsOpf() ? 'missing_model' : 'unsupported_platform', JSON.stringify(status))
     assert.equal(status.device, 'auto')
     assert.equal(status.model, 'privacy-filter-q8.gguf')
-    assert.equal(engine.opfSupported(), process.platform !== 'win32')
+    assert.equal(engine.opfSupported(), maskdSupportsOpf())
   })
 
   const stats = engine.stats()

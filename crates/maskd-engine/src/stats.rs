@@ -41,6 +41,8 @@ pub struct StatsSnapshot {
     pub opf_cache_hits: u64,
     pub opf_errors: u64,
     pub opf_respawns: u64,
+    /// Requests that skipped the neural detector because they exceeded the scan budget.
+    pub opf_skipped: u64,
 }
 
 /// Live counter set owned by one [`crate::MaskEngine`].
@@ -60,6 +62,7 @@ pub struct EngineStats {
     opf_forward_tokens: AtomicU64,
     opf_cache_hits: AtomicU64,
     opf_errors: AtomicU64,
+    opf_skipped: AtomicU64,
     latency: Vec<AtomicU64>,
     categories: Mutex<BTreeMap<String, u64>>,
 }
@@ -88,6 +91,7 @@ impl EngineStats {
             opf_forward_tokens: AtomicU64::new(0),
             opf_cache_hits: AtomicU64::new(0),
             opf_errors: AtomicU64::new(0),
+            opf_skipped: AtomicU64::new(0),
             latency: (0..LATENCY_BUCKETS).map(|_| AtomicU64::new(0)).collect(),
             categories: Mutex::new(BTreeMap::new()),
         }
@@ -109,6 +113,11 @@ impl EngineStats {
 
     pub fn record_opf_error(&self) {
         self.opf_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one request that exceeded the neural scan budget.
+    pub fn record_opf_skipped(&self) {
+        self.opf_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one successfully masked request.
@@ -191,6 +200,7 @@ impl EngineStats {
             opf_cache_hits: self.opf_cache_hits.load(Ordering::Relaxed),
             opf_errors: self.opf_errors.load(Ordering::Relaxed),
             opf_respawns: 0,
+            opf_skipped: self.opf_skipped.load(Ordering::Relaxed),
         }
     }
 
