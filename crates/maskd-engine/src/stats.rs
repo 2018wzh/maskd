@@ -213,7 +213,7 @@ impl EngineStats {
         if total == 0 {
             return 0;
         }
-        let target = (total.saturating_mul(percentile) + 99) / 100;
+        let target = total.saturating_mul(percentile).div_ceil(100);
         let mut seen = 0u64;
         for (index, bucket) in self.latency.iter().enumerate() {
             seen += bucket.load(Ordering::Relaxed);

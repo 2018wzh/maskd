@@ -318,10 +318,12 @@ mod tests {
 
     #[test]
     fn enabled_config_reports_the_platform_verdict() {
-        let mut config = InferenceConfig::default();
-        config.enabled = true;
-        config.model_dir = std::env::temp_dir();
-        config.worker_bin = std::env::temp_dir().join("does-not-exist");
+        let config = InferenceConfig {
+            enabled: true,
+            model_dir: std::env::temp_dir(),
+            worker_bin: std::env::temp_dir().join("does-not-exist"),
+            ..InferenceConfig::default()
+        };
         let (detector, status) = load(&config, &Default::default(), [0u8; 32], 1024, 1024);
         assert!(detector.is_none());
         if supported() {
@@ -334,8 +336,10 @@ mod tests {
 
     #[test]
     fn settling_a_started_worker_reports_ready_or_degraded() {
-        let mut config = InferenceConfig::default();
-        config.enabled = true;
+        let config = InferenceConfig {
+            enabled: true,
+            ..InferenceConfig::default()
+        };
         let starting = OpfStatus::from_state(OpfStatusState::Starting, None).with_identity(&config);
         assert!(starting.active());
         let ready = settle(&starting, true, None);
