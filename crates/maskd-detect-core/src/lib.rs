@@ -45,6 +45,11 @@ pub trait AsyncDetectorBackend: Send + Sync {
     fn respawn_count(&self) -> u64 {
         0
     }
+    /// Tokens this backend would encode for one unit of text, when it can answer
+    /// cheaply. Hosts use it to size a scan budget in tokens instead of bytes.
+    fn count_tokens(&self, _text: &str) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]

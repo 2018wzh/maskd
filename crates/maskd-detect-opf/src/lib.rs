@@ -150,6 +150,11 @@ impl AsyncDetectorBackend for OpfDetector {
         Box::pin(async move { self.pool.is_healthy().await })
     }
 
+    /// Encode with the model tokenizer only: no inference, no worker round trip.
+    fn count_tokens(&self, text: &str) -> Option<usize> {
+        self.tokenizer.encode(text, false).ok().map(|enc| enc.get_ids().len())
+    }
+
     fn respawn_count(&self) -> u64 {
         self.pool.respawn_count.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -397,6 +402,19 @@ impl DetectionPipeline {
 
     pub fn has_opf(&self) -> bool {
         self.opf.is_some()
+    }
+
+    /// Total tokens the neural backend would scan for these units.
+    ///
+    /// `None` when no detector is loaded (the budget then does not matter) or when
+    /// the backend cannot count cheaply; hosts fall back to a byte estimate.
+    pub fn token_count(&self, units: &[ScanUnit]) -> Option<usize> {
+        let backend = self.opf.as_ref()?;
+        let mut total = 0usize;
+        for unit in units {
+            total = total.checked_add(backend.count_tokens(&unit.text)?)?;
+        }
+        Some(total)
     }
 
     pub async fn is_healthy(&self) -> bool {

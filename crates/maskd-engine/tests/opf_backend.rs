@@ -157,8 +157,8 @@ async fn oversized_bodies_keep_rules_but_skip_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = EngineConfig::new(dir.path());
     config.inference.enabled = true;
-    // One byte of budget: every body is "too large" for the model.
-    config.opf_max_scan_bytes = 1;
+    // One token of budget: every body is "too large" for the model.
+    config.opf_max_scan_tokens = 1;
     let backend = Arc::new(MarkerBackend {
         calls: AtomicU64::new(0),
     });

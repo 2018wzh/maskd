@@ -113,13 +113,14 @@ pub struct EngineConfig {
     pub cache: maskd_core::CacheConfig,
     /// Tenant key for detector caches. All-zero derives one from the subject.
     pub cache_key: [u8; 32],
-    /// Scanned bytes above which one request skips the neural detector.
+    /// Scanned tokens above which one request skips the neural detector.
     ///
-    /// The worker sustains roughly 2.3k forwarded tokens per second, so a first
-    /// scan of a multi-megabyte conversation body costs minutes. Requests above
-    /// this budget are masked by the deterministic rules only, and the skip is
-    /// counted; `0` disables the budget.
-    pub opf_max_scan_bytes: usize,
+    /// Counted with the model tokenizer, before any inference: the worker
+    /// sustains roughly 2.3k forwarded tokens per second, so a first scan of a
+    /// multi-megabyte conversation body costs minutes. Requests above this budget
+    /// are masked by the deterministic rules only, and the skip is counted; `0`
+    /// disables the budget.
+    pub opf_max_scan_tokens: usize,
 }
 
 impl EngineConfig {
@@ -140,7 +141,7 @@ impl EngineConfig {
             inference: base.inference.clone(),
             cache: base.cache.clone(),
             cache_key: [0u8; 32],
-            opf_max_scan_bytes: 131_072,
+            opf_max_scan_tokens: 131_072,
         }
     }
 
@@ -745,8 +746,19 @@ impl MaskEngine {
             .read()
             .map(|guard| guard.is_some())
             .unwrap_or(false);
-        let budget = self.config.opf_max_scan_bytes;
-        let over_budget = budget > 0 && scanned > budget as u64;
+        // The budget is in tokens, counted with the model tokenizer, so the same
+        // number means the same work on prose and on code. Falls back to a bytes
+        // estimate (~4 bytes per token) when the backend cannot count cheaply.
+        let budget = self.config.opf_max_scan_tokens;
+        let counted = match opf_loaded {
+            true => self.pipeline_handle().ok().and_then(|p| p.token_count(units)),
+            false => None,
+        };
+        let over_budget = budget > 0
+            && match counted {
+                Some(tokens) => tokens > budget,
+                None => scanned > (budget as u64).saturating_mul(4),
+            };
         // A body past the budget keeps rules coverage without paying a multi-minute
         // first scan; the skip is counted so the host can surface it.
         let (pipeline, policy) = match opf_loaded {
