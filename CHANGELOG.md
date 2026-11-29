@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-29
+
+### Fixed
+- **Worker build on a Windows CI runner**: the MSVC fix step matched the flag line with a line-ending anchor that never fires on a CRLF checkout, and the clone now asks for LF (`-c core.autocrlf=false`). Both were invisible locally because this checkout was cloned with LF.
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed
